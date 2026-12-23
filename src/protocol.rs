@@ -36,7 +36,25 @@
 //!     cmd 0x07 -> resp[5] = polling-rate index 1..5 = 500/1000/2000/4000/8000.
 //!     cmd 0x08 -> resp[5] = tracking mode; "Standard" modes cap the rate at 1 kHz.
 //!   Verified on an XE-S-L behind a VXD02 4K dongle (PID 0x2001).
-use crate::hid::{enumerate, HidDevice, HidDeviceInfo, PULSAR_VID, VAXEE_VID};
+//!
+//! Logitech (LIGHTSPEED receiver; HID++ 2.0, register map as in Linux
+//! hid-logitech-hidpp and Solaar):
+//!   20-byte reports `11 <slot> <feature index> <fn << 4 | sw id> <params…>` on
+//!   the `0xff00:0x02` collection; the reply echoes the first four bytes with
+//!   data at [4..], an error is `11 <slot> ff <feature index> <fn|sw> <code>`.
+//!   Feature indexes differ per model, so each feature ID is first looked up
+//!   through the root feature (index 0, fn 0; [4] = index, 0 = unsupported).
+//!     0x0005 (name): fn 0 -> [4] = length, fn 1 (offset) -> 16 characters,
+//!                    fn 2 -> [4] = device type, 3 = mouse.
+//!     0x1004 (unified battery): fn 1 -> [4] = battery %, [5] = level flags,
+//!                    [6] = charging status.
+//!     0x8061 (extended report rate): fn 2 (connection) -> [4] = 0..6 = 125 Hz …
+//!                    8 kHz; connection 0 = cable, 1 = wireless, each with its
+//!                    own rate. Read only here: in onboard-profile mode the
+//!                    mouse answers fn 3 (set) with error 2, and leaving that
+//!                    mode would also drop the profile's DPI and button settings.
+//!   Verified on a PRO 2 LIGHTSPEED on its receiver (PID 0xc54d).
+use crate::hid::{enumerate, HidDevice, HidDeviceInfo, LOGITECH_VID, PULSAR_VID, VAXEE_VID};
 use std::time::{Duration, Instant};
 
 pub struct BatteryStatus {
@@ -55,7 +73,7 @@ pub struct PollingInfo {
     /// Highest rate the current link (cable, dongle, tracking mode) supports.
     pub max_hz: u16,
     /// Every rate this vendor's protocol can encode, ascending; the menu
-    /// offers those up to `max_hz`.
+    /// offers those up to `max_hz`. Empty if the rate can only be read.
     pub rates: &'static [u16],
 }
 
@@ -83,12 +101,17 @@ pub fn read_battery() -> ReadResult {
     if let Some(info) = find_vaxee(&devices) {
         return vaxee_read(&with_vendor("VAXEE", info));
     }
+    let logitech = find_logitech(&devices);
+    if !logitech.is_empty() {
+        return logitech_read(&logitech);
+    }
     ReadResult::NoDevice
 }
 
 /// Write `hz` to whichever supported mouse is connected (same priority as
-/// `read_battery`). Returns `true` once the mouse has acknowledged the write;
-/// the caller re-reads afterwards, so this is only a hint.
+/// `read_battery`; Logitech rates are read-only). Returns `true` once the mouse
+/// has acknowledged the write; the caller re-reads afterwards, so this is only
+/// a hint.
 pub fn set_polling(hz: u16) -> bool {
     let devices = enumerate();
     if let Some(info) = find_pulsar(&devices) {
@@ -133,6 +156,14 @@ fn find_vaxee(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
         .find(|d| d.vid == VAXEE_VID && d.usage_page == 0xff05)
 }
 
+/// HID++ "long report" collections: one per receiver or cabled device.
+fn find_logitech(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
+    devices
+        .iter()
+        .filter(|d| d.vid == LOGITECH_VID && d.usage_page == 0xff00 && d.usage == 0x0002)
+        .collect()
+}
+
 /// Write `hz` into the active profile of a Pulsar mouse.
 fn set_pulsar_polling(info: &HidDeviceInfo, hz: u16) -> bool {
     let Some(code) = pulsar_rate_code(hz) else {
@@ -169,18 +200,20 @@ fn set_vaxee_polling(info: &HidDeviceInfo, hz: u16) -> bool {
 
 /// The HID product string is often just the receiver name ("8K Dongle Gen.2"),
 /// so prefix the vendor for the tooltip unless it already names it.
-fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
-    let product = if info
-        .product
+fn vendor_name(vendor: &str, product: &str) -> String {
+    if product
         .to_ascii_lowercase()
         .contains(&vendor.to_ascii_lowercase())
     {
-        info.product.clone()
+        product.to_string()
     } else {
-        format!("{vendor} {}", info.product)
-    };
+        format!("{vendor} {product}")
+    }
+}
+
+fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
     HidDeviceInfo {
-        product,
+        product: vendor_name(vendor, &info.product),
         path: info.path.clone(),
         ..*info
     }
@@ -328,6 +361,98 @@ fn set_xs1_polling(candidates: &[&HidDeviceInfo], hz: u16) -> bool {
     acked
 }
 
+/// Read a Logitech mouse through the first candidate that turns out to be one.
+/// Keyboards and headsets share the vendor ID and usage page, so a device that
+/// answers but isn't a mouse with a battery is skipped rather than reported.
+fn logitech_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
+    let mut result = ReadResult::NoDevice;
+    for info in candidates {
+        let product = vendor_name("Logitech", &info.product);
+        let status = HidDevice::open(info).and_then(|dev| logitech_status(&dev, &product));
+        match status {
+            Some(Some(status)) => return ReadResult::Ok(status),
+            Some(None) => {}
+            None => result = ReadResult::NoResponse(product),
+        }
+    }
+    result
+}
+
+/// Battery status of the device behind one collection: `Some(None)` if it isn't
+/// a mouse that reports a percentage, `None` if it stopped (or never started)
+/// answering, so the caller can keep showing the last reading.
+fn logitech_status(dev: &HidDevice, fallback_name: &str) -> Option<Option<BatteryStatus>> {
+    // Every HID++ 2.0 device has the name feature, so its lookup doubles as
+    // the wake-up probe: try twice before giving up on a slot.
+    let (slot, name_index) = LOGITECH_SLOTS.iter().find_map(|&slot| {
+        (0..2)
+            .find_map(|_| logitech_feature(dev, slot, LOGITECH_FEAT_NAME))
+            .map(|index| (slot, index))
+    })?;
+    let query =
+        |index, func, param| logitech_xact(dev, &logitech_request(slot, index, func, param));
+    if name_index == 0 || query(name_index, 2, [0; 3])?[4] != LOGITECH_TYPE_MOUSE {
+        return Some(None);
+    }
+    let battery = logitech_feature(dev, slot, LOGITECH_FEAT_BATTERY)?;
+    if battery == 0 {
+        return Some(None);
+    }
+    let reply = query(battery, 1, [0; 3])?;
+    // The USB product string is just "USB Receiver"; ask the mouse instead.
+    let name = query(name_index, 0, [0; 3]).and_then(|len| {
+        let chunks: Option<Vec<_>> = (0..len[4])
+            .step_by(16)
+            .map(|offset| query(name_index, 1, [offset, 0, 0]))
+            .collect();
+        parse_logitech_name(len[4], &chunks?)
+    });
+    let product = name.map_or_else(
+        || fallback_name.to_string(),
+        |name| vendor_name("Logitech", &name),
+    );
+    let Some(mut status) = parse_logitech(&reply, &product) else {
+        return Some(None);
+    };
+    // Best effort: the tray still works without it.
+    status.polling = logitech_feature(dev, slot, LOGITECH_FEAT_RATE)
+        .filter(|&index| index != 0)
+        .and_then(|index| {
+            parse_logitech_polling(&query(index, 2, [logitech_connection(slot), 0, 0])?)
+        });
+    Some(Some(status))
+}
+
+/// Index of feature `id` on the device in `slot`: `Some(0)` if it lacks the
+/// feature, `None` if it didn't answer.
+fn logitech_feature(dev: &HidDevice, slot: u8, id: u16) -> Option<u8> {
+    let [hi, lo] = id.to_be_bytes();
+    logitech_xact(dev, &logitech_request(slot, 0, 0, [hi, lo, 0])).map(|resp| resp[4])
+}
+
+/// Send one HID++ request and wait for its answer, skipping notifications and
+/// replies to other software. Answers normally take under 10 ms. A receiver
+/// reports an unreachable mouse on another collection, so that is a timeout.
+fn logitech_xact(dev: &HidDevice, req: &[u8; LOGITECH_REPORT_LEN]) -> Option<Vec<u8>> {
+    if !dev.write(req) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let resp = dev.read_timeout(remaining.as_millis() as u32)?;
+        if logitech_answers(req, &resp) {
+            return Some(resp);
+        }
+        if logitech_refused(req, &resp) {
+            return None;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure framing/parsing — no HID access, covered by unit tests below.
 
@@ -365,6 +490,20 @@ const VAXEE_CMD_CHARGING: u8 = 0x10;
 /// Receiver PIDs (the web driver's `DefWireless`); anything else on the
 /// vendor page is the mouse itself on a cable.
 const VAXEE_DONGLE_PIDS: [u16; 4] = [0x1001, 0x1002, 0x2001, 0x2002];
+
+/// HID++ "long" report: ID, slot, feature index, function | software ID, and
+/// 16 parameter bytes.
+const LOGITECH_REPORT_ID: u8 = 0x11;
+const LOGITECH_REPORT_LEN: usize = 20;
+/// Echoed in replies; an arbitrary non-zero nibble (0 marks notifications).
+const LOGITECH_SW_ID: u8 = 0x0b;
+/// First slot of a receiver, then the mouse itself on a cable.
+const LOGITECH_SLOTS: [u8; 2] = [0x01, LOGITECH_SLOT_CABLE];
+const LOGITECH_SLOT_CABLE: u8 = 0xff;
+const LOGITECH_FEAT_NAME: u16 = 0x0005;
+const LOGITECH_FEAT_BATTERY: u16 = 0x1004;
+const LOGITECH_FEAT_RATE: u16 = 0x8061;
+const LOGITECH_TYPE_MOUSE: u8 = 3;
 
 /// Build a 17-byte Pulsar frame: report ID, command, `body` from byte 2, and
 /// the checksum in byte 16.
@@ -635,6 +774,70 @@ fn parse_vaxee(bat: &[u8], chg: &[u8], product: &str) -> BatteryStatus {
         product: product.to_string(),
         polling: None,
     }
+}
+
+/// Build a HID++ request for function `func` of the feature at `index`.
+fn logitech_request(slot: u8, index: u8, func: u8, params: [u8; 3]) -> [u8; LOGITECH_REPORT_LEN] {
+    let mut req = [0u8; LOGITECH_REPORT_LEN];
+    req[..4].copy_from_slice(&[LOGITECH_REPORT_ID, slot, index, func << 4 | LOGITECH_SW_ID]);
+    req[4..7].copy_from_slice(&params);
+    req
+}
+
+/// An answer is a full-length report echoing the request's four-byte header.
+fn logitech_answers(req: &[u8], resp: &[u8]) -> bool {
+    resp.len() == LOGITECH_REPORT_LEN && resp[..4] == req[..4]
+}
+
+/// An error puts `ff` in front of the echoed feature index and function.
+fn logitech_refused(req: &[u8], resp: &[u8]) -> bool {
+    resp.len() == LOGITECH_REPORT_LEN
+        && resp[..2] == req[..2]
+        && resp[2] == 0xff
+        && resp[3..5] == req[2..4]
+}
+
+/// Join the 16-byte name chunks and cut them to the reported length (the tail
+/// of the last chunk is junk).
+fn parse_logitech_name(len: u8, chunks: &[Vec<u8>]) -> Option<String> {
+    let bytes: Vec<u8> = chunks.iter().flat_map(|c| &c[4..]).copied().collect();
+    let name = String::from_utf8_lossy(bytes.get(..len as usize)?)
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Decode a unified-battery status answer. The percentage is optional in
+/// HID++; a device without it sends 0 next to a "good" (4) or "full" (8) level.
+fn parse_logitech(resp: &[u8], product: &str) -> Option<BatteryStatus> {
+    let (percent, level, status) = (resp[4], resp[5], resp[6]);
+    if percent == 0 && level >= 4 {
+        return None;
+    }
+    Some(BatteryStatus {
+        percent: percent.min(100),
+        // 0 = discharging, 1 = charging, 2 = charging slowly, 3 = full, 4 = error.
+        charging: (1..=3).contains(&status),
+        voltage_mv: None,
+        product: product.to_string(),
+        polling: None,
+    })
+}
+
+/// Connection whose rate to ask for: the mouse keeps one for the cable (0) and
+/// one for wireless (1), and defaults to the cable's.
+fn logitech_connection(slot: u8) -> u8 {
+    u8::from(slot != LOGITECH_SLOT_CABLE)
+}
+
+/// Current rate from an extended-report-rate answer: 0..6 = 125 Hz … 8 kHz.
+fn parse_logitech_polling(resp: &[u8]) -> Option<PollingInfo> {
+    let hz = (resp[4] <= 6).then(|| 125u16 << resp[4])?;
+    Some(PollingInfo {
+        hz,
+        max_hz: hz,
+        rates: &[], // read-only, see the module docs
+    })
 }
 
 #[cfg(test)]
@@ -1045,5 +1248,91 @@ mod tests {
         assert!(
             parse_vaxee_polling(&vaxee_reply(0x07, 3), &vaxee_reply(0x0b, 1), 0x2001).is_none()
         );
+    }
+
+    /// A 20-byte HID++ report from its leading bytes.
+    fn logitech_buf(head: &[u8]) -> Vec<u8> {
+        let mut r = head.to_vec();
+        r.resize(LOGITECH_REPORT_LEN, 0);
+        r
+    }
+
+    #[test]
+    fn logitech_request_and_reply_matching() {
+        // Captured on a PRO 2 LIGHTSPEED: feature 0x1004 lives at index 7.
+        let req = logitech_request(1, 0, 0, [0x10, 0x04, 0]);
+        assert_eq!(&req[..8], &[0x11, 0x01, 0x00, 0x0b, 0x10, 0x04, 0, 0]);
+        let reply = logitech_buf(&[0x11, 0x01, 0x00, 0x0b, 0x07, 0x00, 0x05]);
+        assert!(logitech_answers(&req, &reply));
+        assert!(!logitech_refused(&req, &reply));
+        assert!(!logitech_answers(&req, &reply[..7]));
+        // Another slot, another program's software ID, a notification.
+        for (i, b) in [(1, 0x02), (3, 0x0a), (3, 0x00)] {
+            let mut other = reply.clone();
+            other[i] = b;
+            assert!(!logitech_answers(&req, &other));
+            assert!(!logitech_refused(&req, &other));
+        }
+    }
+
+    #[test]
+    fn logitech_error_reply() {
+        // Captured: a rate write refused in onboard-profile mode.
+        let req = logitech_request(1, 0x0e, 3, [3, 0, 0]);
+        let err = logitech_buf(&[0x11, 0x01, 0xff, 0x0e, 0x3b, 0x02]);
+        assert!(logitech_refused(&req, &err));
+        assert!(!logitech_answers(&req, &err));
+        assert!(!logitech_refused(
+            &logitech_request(1, 0x0e, 2, [0; 3]),
+            &err
+        ));
+    }
+
+    #[test]
+    fn logitech_battery_and_charging() {
+        // Captured: 87%, level "full", discharging.
+        let s = parse_logitech(&logitech_buf(&[0x11, 1, 7, 0x1b, 0x57, 0x08, 0]), "PRO 2").unwrap();
+        assert_eq!(s.percent, 87);
+        assert!(!s.charging);
+        assert_eq!(s.voltage_mv, None);
+        assert_eq!(s.product, "PRO 2");
+        for (status, charging) in [(1, true), (2, true), (3, true), (4, false)] {
+            let r = logitech_buf(&[0x11, 1, 7, 0x1b, 50, 4, status]);
+            assert_eq!(parse_logitech(&r, "").unwrap().charging, charging);
+        }
+        // No percentage support vs. genuinely empty.
+        assert!(parse_logitech(&logitech_buf(&[0x11, 1, 7, 0x1b, 0, 8]), "").is_none());
+        assert!(parse_logitech(&logitech_buf(&[0x11, 1, 7, 0x1b, 0, 1]), "").is_some());
+    }
+
+    #[test]
+    fn logitech_name_is_cut_to_length() {
+        let chunk = |text: &[u8]| logitech_buf(&[&[0x11, 1, 3, 0x1b], text].concat());
+        let chunks = [chunk(b"PRO 2 LIGHTSPEED"), chunk(b"\x1b\x02")];
+        assert_eq!(
+            parse_logitech_name(16, &chunks).as_deref(),
+            Some("PRO 2 LIGHTSPEED")
+        );
+        assert_eq!(parse_logitech_name(33, &chunks), None);
+        assert_eq!(parse_logitech_name(0, &[]), None);
+    }
+
+    #[test]
+    fn logitech_rate_is_asked_per_connection() {
+        assert_eq!(logitech_connection(0x01), 1);
+        assert_eq!(logitech_connection(LOGITECH_SLOT_CABLE), 0);
+        // Captured with G HUB showing 1000 Hz wired, 2000 Hz wireless.
+        let hz = |code| parse_logitech_polling(&logitech_buf(&[0x11, 1, 0x0e, 0x2b, code]));
+        assert_eq!(hz(0x03).unwrap().hz, 1000);
+        assert_eq!(hz(0x04).unwrap().hz, 2000);
+    }
+    #[test]
+    fn logitech_rate_is_read_only() {
+        let rate = |code| parse_logitech_polling(&logitech_buf(&[0x11, 1, 0x0e, 0x2b, code]));
+        assert_eq!(rate(0).unwrap().hz, 125);
+        assert_eq!(rate(3).unwrap().hz, 1000); // captured
+        assert_eq!(rate(6).unwrap().hz, 8000);
+        assert!(rate(3).unwrap().rates.is_empty());
+        assert_eq!(rate(7), None);
     }
 }
