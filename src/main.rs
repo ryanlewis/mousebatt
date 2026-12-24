@@ -23,11 +23,11 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use icon::{Hicon, IconStyle};
-use protocol::{read_battery, set_polling, BatteryStatus, ReadResult};
+use protocol::{read_battery, set_polling, BatteryStatus, ReadResult, LAST_DEVICE};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -80,12 +80,13 @@ const WM_DPICHANGED: u32 = 0x02E0;
 
 static POLL_GATE: Mutex<PollGate> = Mutex::new(PollGate::new());
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-/// Polling rate the user picked from the menu, applied by the next poll
-/// thread before it reads the battery (0 = nothing pending).
-static REQUESTED_HZ: AtomicU16 = AtomicU16::new(0);
 
-// Main-thread UI state.
+// Main-thread UI state. `LAST_DEVICE` is the device behind `LAST_GOOD`.
 thread_local! {
+    /// Polling rate the user picked and the device whose menu it came from,
+    /// applied by the next poll before it reads the battery. A poll already in
+    /// flight may switch to another device, which must not get this rate.
+    static REQUESTED_RATE: RefCell<Option<(u16, Option<Vec<u16>>)>> = const { RefCell::new(None) };
     static LAST_GOOD: RefCell<Option<BatteryStatus>> = const { RefCell::new(None) };
     static CUR_ICON: RefCell<Option<Hicon>> = const { RefCell::new(None) };
     /// What the icon last showed, to redraw it when a display setting changes.
@@ -236,10 +237,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WMAPP_POLLDONE => {
             // SAFETY: WMAPP_POLLDONE is only ever posted by `start_poll` with
-            // `lparam` = a `Box<ReadResult>` leaked via `Box::into_raw`; this is
+            // `lparam` = a `Box<PollResult>` leaked via `Box::into_raw`; this is
             // the single place that reclaims it, so it is freed exactly once.
-            let result = unsafe { *Box::from_raw(lparam as *mut ReadResult) };
-            on_poll_done(hwnd, result);
+            let (result, device) = unsafe { *Box::from_raw(lparam as *mut PollResult) };
+            on_poll_done(hwnd, result, device);
             0
         }
         WMAPP_REDRAW => {
@@ -285,18 +286,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// What a poll thread posts back: the reading and its `LAST_DEVICE`.
+type PollResult = (ReadResult, Option<Vec<u16>>);
+
 fn start_poll(hwnd: HWND, if_busy: IfBusy) {
     if !POLL_GATE.lock().unwrap().request(if_busy) {
         return; // a poll is already in flight
     }
     let hwnd_addr = hwnd as usize;
+    let requested = REQUESTED_RATE.take();
+    let device = LAST_DEVICE.with_borrow(Clone::clone);
     std::thread::spawn(move || {
-        let hz = REQUESTED_HZ.swap(0, Ordering::SeqCst);
-        if hz != 0 {
+        if let Some((hz, target)) = requested {
+            LAST_DEVICE.set(target);
             // Success shows up as the moved check mark after the re-read.
             set_polling(hz);
         }
-        let result = Box::into_raw(Box::new(read_battery()));
+        LAST_DEVICE.set(device);
+        let result: PollResult = (read_battery(), LAST_DEVICE.take());
+        let result = Box::into_raw(Box::new(result));
         // SAFETY: on success, ownership of `result` passes to the message queue
         // and `wndproc` reclaims it. PostMessageW only reads its arguments.
         let posted =
@@ -335,24 +343,39 @@ fn redraw_worker(hwnd: HWND) {
     });
 }
 
-fn on_poll_done(hwnd: HWND, result: ReadResult) {
+fn on_poll_done(hwnd: HWND, result: ReadResult, device: Option<Vec<u16>>) {
     // Done here, not by the worker after its post: this could run first, and
     // the `start_poll` below would then be refused.
     let run_again = POLL_GATE.lock().unwrap().finish();
-    let last_pct = LAST_GOOD.with(|g| g.borrow().as_ref().map(|s| s.percent));
-    let view = tray_view(&result, last_pct);
+    let view = LAST_GOOD.with(|g| tray_view(&result, g.borrow().as_ref()));
     update_tray(hwnd, view.percent, &view.text, view.color, &view.tip, false);
-    match result {
-        ReadResult::Ok(s) => LAST_GOOD.with(|g| *g.borrow_mut() = Some(s)),
-        // Forget the last reading so a different mouse plugged in later
-        // can't be shown with this one's percentage.
-        ReadResult::NoDevice => LAST_GOOD.with(|g| *g.borrow_mut() = None),
-        ReadResult::NoResponse(_) => {}
-    }
+    let listed = device.is_some();
+    LAST_DEVICE.set(device);
+    LAST_GOOD.with(|g| g.replace_with(|last| next_last_good(last.take(), result, listed)));
     // The mouse may have changed since this poll read it, or a rate picked
     // while it was in flight is still waiting.
-    if run_again || REQUESTED_HZ.load(Ordering::SeqCst) != 0 {
+    if run_again || REQUESTED_RATE.with_borrow(Option::is_some) {
         start_poll(hwnd, IfBusy::Skip);
+    }
+}
+
+/// The reading to remember after a poll (pure; unit-tested). `listed` is whether
+/// the device behind `last` still is; if not, a rate can't be written to it, so
+/// the menu must stop offering its rates.
+fn next_last_good(
+    last: Option<BatteryStatus>,
+    result: ReadResult,
+    listed: bool,
+) -> Option<BatteryStatus> {
+    match result {
+        ReadResult::Ok(s) => Some(s),
+        // Forget the last reading so a different mouse plugged in later
+        // can't be shown with this one's percentage.
+        ReadResult::NoDevice => None,
+        ReadResult::NoResponse(_) => last.map(|s| BatteryStatus {
+            polling: s.polling.filter(|_| listed),
+            ..s
+        }),
     }
 }
 
@@ -410,7 +433,7 @@ struct TrayView {
     tip: String,
 }
 
-fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
+fn tray_view(result: &ReadResult, last: Option<&BatteryStatus>) -> TrayView {
     match result {
         ReadResult::Ok(s) => {
             let color = if s.charging {
@@ -438,12 +461,17 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
                 tip,
             }
         }
-        ReadResult::NoResponse(product) => match last_pct {
-            Some(pct) => TrayView {
-                percent: Some(pct),
-                text: pct.to_string(),
+        ReadResult::NoResponse(product) => match last {
+            // Named after the device the percentage came from, which need not be
+            // the one that was silent this time.
+            Some(s) => TrayView {
+                percent: Some(s.percent),
+                text: s.percent.to_string(),
                 color: icon::COLOR_STALE,
-                tip: format!("{} — {}% (stale, mouse not responding)", product, pct),
+                tip: format!(
+                    "{} — {}% (stale, mouse not responding)",
+                    s.product, s.percent
+                ),
             },
             None => TrayView {
                 percent: None,
@@ -518,6 +546,7 @@ fn show_menu(hwnd: HWND) {
     let autostart = autostart_enabled();
     let style = STYLE.with(Cell::get);
     let polling = LAST_GOOD.with(|g| g.borrow().as_ref().and_then(|s| s.polling));
+    let device = LAST_DEVICE.with_borrow(Clone::clone);
     let about_open = ABOUT_OPEN.with(Cell::get);
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: the menu (and the submenu it owns) is created and destroyed
@@ -609,7 +638,7 @@ fn show_menu(hwnd: HWND) {
                 .checked_sub(MENU_RATE_BASE)
                 .and_then(|i| polling?.rates.get(i))
             {
-                REQUESTED_HZ.store(hz, Ordering::SeqCst);
+                REQUESTED_RATE.set(Some((hz, device)));
                 start_poll(hwnd, IfBusy::Skip);
             }
         }
@@ -835,14 +864,18 @@ mod tests {
         assert!(t.contains("https://github.com/ryanlewis/mousebatt"));
     }
 
-    fn status(percent: u8, charging: bool, mv: Option<u16>) -> ReadResult {
-        ReadResult::Ok(BatteryStatus {
+    fn reading(percent: u8, charging: bool, mv: Option<u16>) -> BatteryStatus {
+        BatteryStatus {
             percent,
             charging,
             voltage_mv: mv,
             product: "X3".into(),
             polling: None,
-        })
+        }
+    }
+
+    fn status(percent: u8, charging: bool, mv: Option<u16>) -> ReadResult {
+        ReadResult::Ok(reading(percent, charging, mv))
     }
 
     #[test]
@@ -938,10 +971,38 @@ mod tests {
 
     #[test]
     fn no_response_shows_stale_last_value() {
-        let v = tray_view(&ReadResult::NoResponse("X3".into()), Some(60));
+        // Another device's name must not end up next to the X3's percentage.
+        let silent = ReadResult::NoResponse("8K Dongle".into());
+        let v = tray_view(&silent, Some(&reading(60, false, None)));
         assert_eq!(v.text, "60");
         assert_eq!(v.color, icon::COLOR_STALE);
         assert_eq!(v.tip, "X3 — 60% (stale, mouse not responding)");
+    }
+
+    #[test]
+    fn silent_poll_keeps_the_percentage_and_the_rates_only_while_listed() {
+        let last = || {
+            let polling = Some(protocol::PollingInfo {
+                hz: 1000,
+                max_hz: 1000,
+                rates: &protocol::PULSAR_RATES,
+            });
+            Some(BatteryStatus {
+                polling,
+                ..reading(60, false, None)
+            })
+        };
+        let after = |result, listed| next_last_good(last(), result, listed);
+        let silent = || ReadResult::NoResponse("8K Dongle".into());
+
+        let kept = after(silent(), true).unwrap();
+        assert_eq!((kept.percent, kept.polling.is_some()), (60, true));
+        // Its rates could no longer be written to it.
+        let gone = after(silent(), false).unwrap();
+        assert_eq!((gone.percent, gone.polling), (60, None));
+
+        assert_eq!(after(status(85, false, None), false).unwrap().percent, 85);
+        assert!(after(ReadResult::NoDevice, false).is_none());
     }
 
     #[test]
@@ -966,19 +1027,26 @@ mod tests {
     fn tray_view_percent_tracks_result() {
         assert_eq!(tray_view(&status(85, false, None), None).percent, Some(85));
         assert_eq!(
-            tray_view(&ReadResult::NoResponse("X3".into()), Some(60)).percent,
+            tray_view(
+                &ReadResult::NoResponse("X3".into()),
+                Some(&reading(60, false, None))
+            )
+            .percent,
             Some(60)
         );
         assert_eq!(
             tray_view(&ReadResult::NoResponse("X3".into()), None).percent,
             None
         );
-        assert_eq!(tray_view(&ReadResult::NoDevice, Some(60)).percent, None);
+        assert_eq!(
+            tray_view(&ReadResult::NoDevice, Some(&reading(60, false, None))).percent,
+            None
+        );
     }
 
     #[test]
     fn no_device() {
-        let v = tray_view(&ReadResult::NoDevice, Some(60));
+        let v = tray_view(&ReadResult::NoDevice, Some(&reading(60, false, None)));
         assert_eq!(v.text, "?");
         assert_eq!(v.color, icon::COLOR_STALE);
         assert_eq!(v.tip, "No supported mouse found");
