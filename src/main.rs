@@ -294,16 +294,15 @@ fn start_poll(hwnd: HWND, if_busy: IfBusy) {
         return; // a poll is already in flight
     }
     let hwnd_addr = hwnd as usize;
-    let (hz, device) = match REQUESTED_RATE.take() {
-        Some((hz, device)) => (Some(hz), device),
-        None => (None, LAST_DEVICE.with_borrow(Clone::clone)),
-    };
+    let requested = REQUESTED_RATE.take();
+    let device = LAST_DEVICE.with_borrow(Clone::clone);
     std::thread::spawn(move || {
-        LAST_DEVICE.set(device);
-        if let Some(hz) = hz {
+        if let Some((hz, target)) = requested {
+            LAST_DEVICE.set(target);
             // Success shows up as the moved check mark after the re-read.
             set_polling(hz);
         }
+        LAST_DEVICE.set(device);
         let result: PollResult = (read_battery(), LAST_DEVICE.take());
         let result = Box::into_raw(Box::new(result));
         // SAFETY: on success, ownership of `result` passes to the message queue
@@ -350,21 +349,33 @@ fn on_poll_done(hwnd: HWND, result: ReadResult, device: Option<Vec<u16>>) {
     let run_again = POLL_GATE.lock().unwrap().finish();
     let view = LAST_GOOD.with(|g| tray_view(&result, g.borrow().as_ref()));
     update_tray(hwnd, view.percent, &view.text, view.color, &view.tip, false);
-    match result {
-        // Set together: the menu offers the one's rates and writes to the other.
-        ReadResult::Ok(s) => {
-            LAST_GOOD.with(|g| *g.borrow_mut() = Some(s));
-            LAST_DEVICE.set(device);
-        }
-        // Forget the last reading so a different mouse plugged in later
-        // can't be shown with this one's percentage.
-        ReadResult::NoDevice => LAST_GOOD.with(|g| *g.borrow_mut() = None),
-        ReadResult::NoResponse(_) => {}
-    }
+    let listed = device.is_some();
+    LAST_DEVICE.set(device);
+    LAST_GOOD.with(|g| g.replace_with(|last| next_last_good(last.take(), result, listed)));
     // The mouse may have changed since this poll read it, or a rate picked
     // while it was in flight is still waiting.
     if run_again || REQUESTED_RATE.with_borrow(Option::is_some) {
         start_poll(hwnd, IfBusy::Skip);
+    }
+}
+
+/// The reading to remember after a poll (pure; unit-tested). `listed` is whether
+/// the device behind `last` still is; if not, a rate can't be written to it, so
+/// the menu must stop offering its rates.
+fn next_last_good(
+    last: Option<BatteryStatus>,
+    result: ReadResult,
+    listed: bool,
+) -> Option<BatteryStatus> {
+    match result {
+        ReadResult::Ok(s) => Some(s),
+        // Forget the last reading so a different mouse plugged in later
+        // can't be shown with this one's percentage.
+        ReadResult::NoDevice => None,
+        ReadResult::NoResponse(_) => last.map(|s| BatteryStatus {
+            polling: s.polling.filter(|_| listed),
+            ..s
+        }),
     }
 }
 
@@ -966,6 +977,32 @@ mod tests {
         assert_eq!(v.text, "60");
         assert_eq!(v.color, icon::COLOR_STALE);
         assert_eq!(v.tip, "X3 — 60% (stale, mouse not responding)");
+    }
+
+    #[test]
+    fn silent_poll_keeps_the_percentage_and_the_rates_only_while_listed() {
+        let last = || {
+            let polling = Some(protocol::PollingInfo {
+                hz: 1000,
+                max_hz: 1000,
+                rates: &protocol::PULSAR_RATES,
+            });
+            Some(BatteryStatus {
+                polling,
+                ..reading(60, false, None)
+            })
+        };
+        let after = |result, listed| next_last_good(last(), result, listed);
+        let silent = || ReadResult::NoResponse("8K Dongle".into());
+
+        let kept = after(silent(), true).unwrap();
+        assert_eq!((kept.percent, kept.polling.is_some()), (60, true));
+        // Its rates could no longer be written to it.
+        let gone = after(silent(), false).unwrap();
+        assert_eq!((gone.percent, gone.polling), (60, None));
+
+        assert_eq!(after(status(85, false, None), false).unwrap().percent, 85);
+        assert!(after(ReadResult::NoDevice, false).is_none());
     }
 
     #[test]

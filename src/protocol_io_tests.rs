@@ -342,34 +342,48 @@ fn pulsar_wakes_the_first_device_before_trying_the_next() {
     };
     let awake = |info| FakeDevice::new(info, pulsar_reading());
 
-    // Never read before: listed order.
     plug_in(vec![asleep(pulsar_info()), awake(pulsar_cabled_info())]);
     assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
     assert_eq!(sent(1), NO_REQUESTS);
-
-    // The last one read comes first, wherever it is listed.
-    plug_in(vec![awake(pulsar_cabled_info()), asleep(pulsar_info())]);
-    last_read(&pulsar_info());
-    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
-    assert_eq!(sent(0), NO_REQUESTS);
 }
 
 #[test]
-fn pulsar_asks_an_idle_dongle_only_until_another_device_answers() {
-    let mut two_readings = pulsar_reading();
-    two_readings.extend(pulsar_reading());
-    // Then it goes silent, and the dongle's mouse is back.
-    let mut dongle = vec![Answer(vec![]), Answer(vec![])];
-    dongle.extend(pulsar_reading());
+fn pulsar_returns_to_the_first_device_once_it_is_awake() {
+    // It sleeps through the second of three readings.
+    let mut first = pulsar_reading();
+    first.extend([Answer(vec![]), Answer(vec![])]);
+    first.extend(pulsar_reading());
+    let mut second = pulsar_reading();
+    second.extend(pulsar_reading());
     plug_in(vec![
-        FakeDevice::new(pulsar_info(), dongle),
-        FakeDevice::new(pulsar_cabled_info(), two_readings),
+        FakeDevice::new(pulsar_info(), first),
+        FakeDevice::new(pulsar_cabled_info(), second),
     ]);
-    for _ in 0..2 {
-        assert_eq!(reading().product, "Pulsar X3 LHD");
-        assert_eq!(sent(0).len(), 2);
-    }
     assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+    assert_eq!(reading().product, "Pulsar X3 LHD");
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+}
+
+#[test]
+fn last_device_is_kept_while_listed() {
+    let cable = Some(pulsar_cabled_info().path);
+    plug_in(vec![FakeDevice::new(
+        pulsar_cabled_info(),
+        pulsar_reading(),
+    )]);
+    reading();
+    assert_eq!(LAST_DEVICE.take(), cable);
+
+    // Silent but still there.
+    last_read(&pulsar_cabled_info());
+    silent_device();
+    assert_eq!(LAST_DEVICE.take(), cable);
+
+    // Moved to the dongle, asleep.
+    crate::hid::plug_in(vec![FakeDevice::locked(pulsar_info())]);
+    last_read(&pulsar_cabled_info());
+    silent_device();
+    assert_eq!(LAST_DEVICE.take(), None);
 }
 
 #[test]
@@ -512,14 +526,6 @@ fn xs1_reads_battery_and_polling_from_interface_3() {
             xs1(&[0x00, 0x01, 0x89, 0x02], 0x8c),
         ]
     );
-}
-
-#[test]
-fn xs1_reads_the_last_device_first() {
-    plug_in(vec![xs1_answering(3), xs1_answering(2)]);
-    last_read(&xs1_info(2));
-    assert_eq!(reading().percent, 98);
-    assert_eq!(sent(0), NO_REQUESTS);
 }
 
 #[test]

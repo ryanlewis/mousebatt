@@ -72,26 +72,30 @@ pub const PULSAR_RATES: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 pub const VAXEE_RATES: [u16; 5] = [500, 1000, 2000, 4000, 8000];
 
 thread_local! {
-    /// Path of the device that gave the last good reading: `read_battery` tries
-    /// it first and `set_polling` writes to no other. Kept per thread, so each
-    /// poll thread is handed the path and hands it back with its result.
+    /// Path of the device that gave the last good reading, the only one
+    /// `set_polling` writes to. `read_battery` clears it once that device is no
+    /// longer listed. Kept per thread, so a poll thread is handed the path and
+    /// hands it back with its result.
     pub static LAST_DEVICE: std::cell::RefCell<Option<Vec<u16>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub fn read_battery() -> ReadResult {
     let devices = enumerate();
+    if !devices.iter().any(is_last_device) {
+        LAST_DEVICE.set(None);
+    }
     let pulsar = find_pulsar(&devices);
     if !pulsar.is_empty() {
-        return pulsar_read(pulsar);
+        return pulsar_read(&pulsar);
     }
     let xs1 = find_xs1(&devices);
     if !xs1.is_empty() {
-        return xs1_read(xs1);
+        return xs1_read(&xs1);
     }
     let vaxee = find_vaxee(&devices);
     if !vaxee.is_empty() {
-        return vaxee_read(vaxee);
+        return vaxee_read(&vaxee);
     }
     ReadResult::NoDevice
 }
@@ -204,20 +208,17 @@ fn is_last_device(info: &HidDeviceInfo) -> bool {
     LAST_DEVICE.with_borrow(|last| last.as_ref() == Some(&info.path))
 }
 
-/// Read the first candidate that answers, starting with the one that did last
-/// time: an idle dongle stays listed while its mouse is on the cable, and only
-/// a timeout tells it from a sleeping mouse. Each gets all its `attempts` before
-/// the next is tried, so a mouse that only needs waking isn't passed over.
+/// Read the first candidate that answers: an idle dongle stays listed while its
+/// mouse is on the cable, and only a timeout tells it from a sleeping mouse.
+/// Each gets all its `attempts` before the next is tried, so a mouse that only
+/// needs waking isn't passed over.
 fn read_first(
     vendor: &str,
-    mut candidates: Vec<&HidDeviceInfo>,
+    candidates: &[&HidDeviceInfo],
     attempts: usize,
     read: impl Fn(&HidDevice, &HidDeviceInfo) -> Option<BatteryStatus>,
 ) -> ReadResult {
-    if let Some(last) = candidates.iter().position(|d| is_last_device(d)) {
-        candidates[..=last].rotate_right(1);
-    }
-    for info in &candidates {
+    for info in candidates {
         let Some(dev) = HidDevice::open(info) else {
             continue;
         };
@@ -231,7 +232,7 @@ fn read_first(
 }
 
 /// Read the first Pulsar mouse that answers.
-fn pulsar_read(candidates: Vec<&HidDeviceInfo>) -> ReadResult {
+fn pulsar_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
     // The battery query doubles as the wake-up probe: a sleeping mouse ignores
     // the first attempt, hence the second.
     let req = pulsar_frame(PULSAR_CMD_POWER, &[]);
@@ -277,7 +278,7 @@ fn pulsar_polling(dev: &HidDevice) -> Option<PollingInfo> {
 }
 
 /// Read the first VAXEE mouse that answers.
-fn vaxee_read(candidates: Vec<&HidDeviceInfo>) -> ReadResult {
+fn vaxee_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
     read_first("VAXEE", candidates, 2, |dev, info| {
         let query = |cmd: u8| vaxee_xact(dev, &vaxee_request(cmd));
         let (Some(bat), Some(chg)) = (query(VAXEE_CMD_BATTERY), query(VAXEE_CMD_CHARGING)) else {
@@ -306,7 +307,7 @@ fn vaxee_xact(dev: &HidDevice, req: &[u8]) -> Option<Vec<u8>> {
 
 /// Read a Pulsar XS-1 mouse through the first candidate collection that
 /// answers (interface 2 refuses the feature write outright, so it costs little).
-fn xs1_read(candidates: Vec<&HidDeviceInfo>) -> ReadResult {
+fn xs1_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
     // Once each: `xs1_xact` already waits out the radio round trip.
     read_first("Pulsar", candidates, 1, |dev, info| {
         let query = |cmd: [u8; 3]| xs1_xact(dev, cmd, &[]);
