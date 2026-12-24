@@ -1,4 +1,5 @@
-//! Render the battery percentage as text into a tray-sized HICON via GDI.
+//! Render the battery charge into a tray-sized HICON: the percentage as text via
+//! GDI, a painted battery glyph, or both.
 //!
 //! The digits are drawn the way Explorer draws the taskbar clock: Segoe UI at
 //! the tray's real pixel size, with the user's font smoothing (ClearType by
