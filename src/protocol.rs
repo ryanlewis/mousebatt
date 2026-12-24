@@ -750,6 +750,7 @@ mod tests {
         r[1] = 0x05;
         assert!(parse_pulsar(&r, "X3").is_none());
         assert!(parse_pulsar(&pulsar_reply(50, 0, 0)[..9], "X3").is_none());
+        assert!(parse_pulsar(&pulsar_reply(50, 0, 0)[..10], "X3").is_some());
         assert!(parse_pulsar(&[], "X3").is_none());
     }
 
@@ -784,6 +785,7 @@ mod tests {
         assert_eq!(parse_pulsar_link_max(&info_reply(5)), Some(8000));
         assert_eq!(parse_pulsar_link_max(&info_reply(9)), None);
         assert_eq!(parse_pulsar_link_max(&info_reply(2)[..12]), None);
+        assert_eq!(parse_pulsar_link_max(&info_reply(2)[..13]), Some(1000));
         let mut wrong_cmd = info_reply(2);
         wrong_cmd[1] = 0x04;
         assert_eq!(parse_pulsar_link_max(&wrong_cmd), None);
@@ -808,6 +810,16 @@ mod tests {
         other_addr[4] = 0x02;
         assert_eq!(parse_pulsar_polling(&other_addr), None);
         assert_eq!(parse_pulsar_polling(&mem_reply(0x01, 0x54)[..7]), None);
+        assert_eq!(
+            parse_pulsar_polling(&mem_reply(0x01, 0x54)[..8]),
+            Some(1000)
+        );
+        // Another report, and the reply to another command.
+        for i in [0, 1] {
+            let mut wrong_header = mem_reply(0x01, 0x54);
+            wrong_header[i] = 0x04;
+            assert_eq!(parse_pulsar_polling(&wrong_header), None);
+        }
     }
 
     #[test]
@@ -819,9 +831,10 @@ mod tests {
         other_value[7] = 0x54;
         assert!(!pulsar_set_acked(&req, &other_value));
         assert!(!pulsar_set_acked(&req, &req[..7]));
+        assert!(pulsar_set_acked(&req, &req[..8]));
         // Trailing bytes/checksum are not part of the ack.
         let mut junk_tail = req;
-        junk_tail[16] = 0;
+        junk_tail[8..].fill(0xff);
         assert!(pulsar_set_acked(&req, &junk_tail));
     }
 
@@ -894,6 +907,9 @@ mod tests {
         assert!(parse_xs1(&xs1_8k_charging(false), &xs1_8k_battery(), "P").is_none());
         let no_mouse = xs1_buf(&[0x01, 0x08, 0x81, 0x01, 0, 0, 0xff], 0x018a);
         assert!(parse_xs1(&no_mouse, &xs1_8k_charging(false), "P").is_none());
+        // 100 % is still a reading.
+        let full = xs1_buf(&[0x01, 0x08, 0x81, 0x01, 0, 0, 100], 0xef);
+        assert!(parse_xs1(&full, &xs1_8k_charging(false), "P").is_some_and(|s| s.percent == 100));
     }
 
     #[test]
@@ -988,6 +1004,7 @@ mod tests {
         assert!(vaxee_valid(vaxee_reply(0x0b, 10)).is_some());
         assert!(vaxee_valid(vaxee_reply(0x00, 10)).is_none());
         assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1]).is_none());
+        assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1, 10]).is_some());
     }
 
     #[test]
