@@ -39,6 +39,15 @@ fn pulsar_info() -> HidDeviceInfo {
     }
 }
 
+/// A second Pulsar device, a mouse on its cable. Name made up.
+fn pulsar_cabled_info() -> HidDeviceInfo {
+    HidDeviceInfo {
+        product: "X3 LHD".into(),
+        path: vec![1, 0],
+        ..pulsar_info()
+    }
+}
+
 fn xs1_info(interface: u8) -> HidDeviceInfo {
     let path = format!(r"\\?\HID#VID_3710&PID_5403&MI_{interface:02}#made-up");
     HidDeviceInfo {
@@ -51,6 +60,16 @@ fn vaxee_info() -> HidDeviceInfo {
     HidDeviceInfo {
         feature_len: 64,
         ..device("vaxee", (VAXEE_VID, 0x2001), (0xff05, 1), "4K Dongle")
+    }
+}
+
+/// A second VAXEE device, a mouse on its cable. Name and PID made up.
+fn vaxee_cabled_info() -> HidDeviceInfo {
+    HidDeviceInfo {
+        product: "XE-S".into(),
+        path: vec![1, 0],
+        pid: 0x1008,
+        ..vaxee_info()
     }
 }
 
@@ -249,6 +268,57 @@ fn pulsar_battery_query_is_retried_once() {
 }
 
 #[test]
+fn pulsar_reads_the_first_device_that_answers() {
+    let cabled = || {
+        let script = answers(vec![
+            pulsar_power_reply(),
+            pulsar_info_reply(),
+            pulsar_rate_reply(),
+        ]);
+        FakeDevice::new(pulsar_cabled_info(), script)
+    };
+    // An idle dongle, listed first: asked once, not twice, before moving on.
+    for (script, case) in [(vec![], "silent"), (vec![Fail], "write fails")] {
+        plug_in(vec![FakeDevice::new(pulsar_info(), script), cabled()]);
+        let status = reading();
+        assert_eq!(status.product, "Pulsar X3 LHD", "{case}");
+        assert_eq!(rates(&status), Some((1000, 1000)), "{case}");
+        assert_eq!(sent(0), [pulsar_power_request()], "{case}");
+        assert_eq!(sent(1).len(), 3, "{case}");
+    }
+
+    plug_in(vec![FakeDevice::locked(pulsar_info()), cabled()]);
+    assert_eq!(reading().product, "Pulsar X3 LHD");
+
+    // Both answer: the first listed wins and the other is left alone.
+    let dongle = FakeDevice::new(pulsar_info(), answers(vec![pulsar_power_reply()]));
+    plug_in(vec![dongle, cabled()]);
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+    assert_eq!(sent(1), NO_REQUESTS);
+}
+
+#[test]
+fn pulsar_retries_every_device_once() {
+    let twice = [pulsar_power_request(), pulsar_power_request()];
+    plug_in(vec![
+        FakeDevice::new(pulsar_info(), vec![]),
+        FakeDevice::new(pulsar_cabled_info(), vec![]),
+    ]);
+    assert_eq!(silent_device(), "Pulsar 8K Dongle Gen.2");
+    assert_eq!(sent(0), twice);
+    assert_eq!(sent(1), twice);
+
+    // The second one needed waking.
+    let script = vec![Answer(vec![]), Answer(vec![pulsar_power_reply()])];
+    plug_in(vec![
+        FakeDevice::new(pulsar_info(), vec![]),
+        FakeDevice::new(pulsar_cabled_info(), script),
+    ]);
+    assert_eq!(reading().product, "Pulsar X3 LHD");
+    assert_eq!(sent(0), twice);
+}
+
+#[test]
 fn pulsar_skips_unrelated_input_reports() {
     // Made up: right command under another report ID, another command, too short.
     let mut other_id = pulsar_power_reply();
@@ -306,6 +376,27 @@ fn pulsar_set_polling_is_retried_once() {
     plug_in_pulsar(answers(vec![wrong_ack.clone(), wrong_ack]));
     assert!(!set_polling(500));
     assert_eq!(sent(0), twice);
+}
+
+#[test]
+fn pulsar_set_polling_moves_on_to_the_next_device() {
+    let refused = pulsar(&[0x08, 0x07, 0, 0, 0, 2, 0x01, 0x54], 0xef); // made up
+    let cases = [
+        ("silent", FakeDevice::new(pulsar_info(), vec![]), 1),
+        (
+            "wrong ack",
+            FakeDevice::new(pulsar_info(), answers(vec![refused])),
+            1,
+        ),
+        ("locked", FakeDevice::locked(pulsar_info()), 0),
+    ];
+    for (case, first, asked) in cases {
+        let script = answers(vec![pulsar_set_500()]);
+        plug_in(vec![first, FakeDevice::new(pulsar_cabled_info(), script)]);
+        assert!(set_polling(500), "{case}");
+        assert_eq!(sent(0).len(), asked, "{case}");
+        assert_eq!(sent(1), [pulsar_set_500()], "{case}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,20 +529,26 @@ fn xs1_dongle_without_a_mouse_is_no_response() {
 }
 
 #[test]
-fn xs1_reading_is_named_after_the_first_candidate() {
-    // Current behaviour, not a goal: with an idle dongle and a cabled mouse
-    // plugged in, the mouse's reading carries the dongle's name.
-    let cabled = HidDeviceInfo {
+fn xs1_reading_is_named_after_the_device_that_answered() {
+    // An idle dongle and a mouse on its cable.
+    let cabled = || HidDeviceInfo {
         pid: 0x3408,
-        product: "Pulsar X2A v3".into(),
+        product: "X2A v3".into(), // made up
         ..xs1_info(2)
     };
     let script = answers(vec![xs1_battery_reply(), xs1_charging_reply()]);
     plug_in(vec![
         FakeDevice::locked(xs1_info(3)),
-        FakeDevice::new(cabled, script),
+        FakeDevice::new(cabled(), script),
     ]);
-    assert_eq!(reading().product, "Pulsar Dongle");
+    assert_eq!(reading().product, "Pulsar X2A v3");
+
+    // Neither answers: still the first one's name.
+    plug_in(vec![
+        FakeDevice::locked(xs1_info(3)),
+        FakeDevice::locked(cabled()),
+    ]);
+    assert_eq!(silent_device(), "Pulsar Dongle");
 }
 
 /// Captured: set 1 kHz.
@@ -567,6 +664,44 @@ fn vaxee_gives_up_after_two_attempts() {
     ]);
     assert_eq!(silent_device(), "VAXEE 4K Dongle");
     assert_eq!(sent(0), [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request));
+}
+
+#[test]
+fn vaxee_reads_the_first_device_that_answers() {
+    // An idle dongle, listed first: asked once, not twice, before moving on.
+    let script = answers(vec![
+        vaxee_battery_reply(),
+        vaxee_charging_reply(),
+        vaxee([0x0e, 0xa5, 0x07, 0x01, 0x01, 0x02]), // made up: 1 kHz
+        vaxee([0x0e, 0xa5, 0x08, 0x01, 0x01, 0x01]),
+    ]);
+    plug_in(vec![
+        FakeDevice::new(vaxee_info(), vec![Fail, Fail]),
+        FakeDevice::new(vaxee_cabled_info(), script),
+    ]);
+    let status = reading();
+    assert_eq!(status.product, "VAXEE XE-S");
+    // The ceiling of the cable, not the dongle.
+    assert_eq!(rates(&status), Some((1000, 1000)));
+    assert_eq!(sent(0), [0x0b, 0x10].map(vaxee_read_request));
+
+    plug_in(vec![
+        FakeDevice::locked(vaxee_info()),
+        FakeDevice::locked(vaxee_cabled_info()),
+    ]);
+    assert_eq!(silent_device(), "VAXEE 4K Dongle");
+}
+
+#[test]
+fn vaxee_set_polling_moves_on_to_the_next_device() {
+    let ack = vaxee([0x0e, 0xa5, 0x07, 0x03, 0x01, 0x01]);
+    plug_in(vec![
+        FakeDevice::new(vaxee_info(), vec![Fail]),
+        FakeDevice::new(vaxee_cabled_info(), answers(vec![ack])),
+    ]);
+    assert!(set_polling(1000));
+    assert_eq!(sent(0), [vaxee_set_1000()]);
+    assert_eq!(sent(1), [vaxee_set_1000()]);
 }
 
 #[test]

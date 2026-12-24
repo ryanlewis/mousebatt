@@ -73,15 +73,17 @@ pub const VAXEE_RATES: [u16; 5] = [500, 1000, 2000, 4000, 8000];
 
 pub fn read_battery() -> ReadResult {
     let devices = enumerate();
-    if let Some(info) = find_pulsar(&devices) {
-        return pulsar_read(&with_vendor("Pulsar", info));
+    let pulsar = find_pulsar(&devices);
+    if !pulsar.is_empty() {
+        return pulsar_read(&pulsar);
     }
     let xs1 = find_xs1(&devices);
     if !xs1.is_empty() {
         return xs1_read(&xs1);
     }
-    if let Some(info) = find_vaxee(&devices) {
-        return vaxee_read(&with_vendor("VAXEE", info));
+    let vaxee = find_vaxee(&devices);
+    if !vaxee.is_empty() {
+        return vaxee_read(&vaxee);
     }
     ReadResult::NoDevice
 }
@@ -91,23 +93,26 @@ pub fn read_battery() -> ReadResult {
 /// the caller re-reads afterwards, so this is only a hint.
 pub fn set_polling(hz: u16) -> bool {
     let devices = enumerate();
-    if let Some(info) = find_pulsar(&devices) {
-        return set_pulsar_polling(info, hz);
+    let pulsar = find_pulsar(&devices);
+    if !pulsar.is_empty() {
+        return set_pulsar_polling(&pulsar, hz);
     }
     let xs1 = find_xs1(&devices);
     if !xs1.is_empty() {
         return set_xs1_polling(&xs1, hz);
     }
-    if let Some(info) = find_vaxee(&devices) {
-        return set_vaxee_polling(info, hz);
+    let vaxee = find_vaxee(&devices);
+    if !vaxee.is_empty() {
+        return set_vaxee_polling(&vaxee, hz);
     }
     false
 }
 
-fn find_pulsar(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
+fn find_pulsar(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
     devices
         .iter()
-        .find(|d| d.vid == PULSAR_VID && d.usage_page == 0xff02)
+        .filter(|d| d.vid == PULSAR_VID && d.usage_page == 0xff02)
+        .collect()
 }
 
 /// Pulsar XS-1 control collections, interface 3 first: interfaces 2 and 3
@@ -127,40 +132,56 @@ fn is_interface_3(path: &[u16]) -> bool {
         .contains("&mi_03")
 }
 
-fn find_vaxee(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
+fn find_vaxee(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
     devices
         .iter()
-        .find(|d| d.vid == VAXEE_VID && d.usage_page == 0xff05)
+        .filter(|d| d.vid == VAXEE_VID && d.usage_page == 0xff05)
+        .collect()
 }
 
-/// Write `hz` into the active profile of a Pulsar mouse.
-fn set_pulsar_polling(info: &HidDeviceInfo, hz: u16) -> bool {
+/// First success of `attempt` over the candidates that open, in order, trying
+/// each at most twice. An idle dongle stays listed while its mouse is on the
+/// cable, and only a timeout tells it from a sleeping mouse. So every device
+/// gets one attempt before any gets a second: the idle one then costs a single
+/// timeout. All stay open, so a late reply is still there for the second.
+fn try_each_twice<T>(
+    candidates: &[&HidDeviceInfo],
+    attempt: impl Fn(&HidDevice, &HidDeviceInfo) -> Option<T>,
+) -> Option<T> {
+    let open: Vec<_> = candidates
+        .iter()
+        .filter_map(|&info| Some((HidDevice::open(info)?, info)))
+        .collect();
+    (0..2).find_map(|_| open.iter().find_map(|(dev, info)| attempt(dev, info)))
+}
+
+/// Write `hz` into the active profile of the first Pulsar mouse to accept it.
+fn set_pulsar_polling(candidates: &[&HidDeviceInfo], hz: u16) -> bool {
     let Some(code) = pulsar_rate_code(hz) else {
-        return false;
-    };
-    let Some(dev) = HidDevice::open(info) else {
         return false;
     };
     let req = pulsar_mem_set(
         PULSAR_ADDR_POLLING,
         &[code, PULSAR_MAGIC.wrapping_sub(code)],
     );
-    (0..2).any(|_| pulsar_xact(&dev, &req).is_some_and(|resp| pulsar_set_acked(&req, &resp)))
+    try_each_twice(candidates, |dev, _| {
+        pulsar_xact(dev, &req).filter(|resp| pulsar_set_acked(&req, resp))
+    })
+    .is_some()
 }
 
-/// Write `hz` to a VAXEE mouse. The link renegotiates after a rate change and
-/// ignores requests for ~300 ms, so give it that before the caller re-reads.
-fn set_vaxee_polling(info: &HidDeviceInfo, hz: u16) -> bool {
+/// Write `hz` to the first VAXEE mouse to accept it. The link renegotiates after
+/// a rate change and ignores requests for ~300 ms, so give it that before the
+/// caller re-reads.
+fn set_vaxee_polling(candidates: &[&HidDeviceInfo], hz: u16) -> bool {
     let Some(index) = vaxee_rate_index(hz) else {
         return false;
     };
-    let Some(dev) = HidDevice::open(info) else {
-        return false;
-    };
-    let acked = (0..2).any(|_| {
-        vaxee_xact(&dev, &vaxee_write_request(VAXEE_CMD_RATE, &[index]))
-            .is_some_and(|resp| vaxee_write_acked(&resp, VAXEE_CMD_RATE))
-    });
+    let acked = try_each_twice(candidates, |dev, _| {
+        vaxee_xact(dev, &vaxee_write_request(VAXEE_CMD_RATE, &[index]))
+            .filter(|resp| vaxee_write_acked(resp, VAXEE_CMD_RATE))
+    })
+    .is_some();
     if acked {
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -186,22 +207,24 @@ fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
     }
 }
 
-fn pulsar_read(info: &HidDeviceInfo) -> ReadResult {
-    let Some(dev) = HidDevice::open(info) else {
-        return ReadResult::NoResponse(info.product.clone());
-    };
+/// Nothing answered: name the first candidate.
+fn no_response(vendor: &str, candidates: &[&HidDeviceInfo]) -> ReadResult {
+    ReadResult::NoResponse(with_vendor(vendor, candidates[0]).product)
+}
+
+/// Read the first Pulsar mouse that answers.
+fn pulsar_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
     // The battery query doubles as the wake-up probe: a sleeping mouse ignores
-    // the first attempt, so try twice before giving up.
+    // the first attempt, hence the second.
     let req = pulsar_frame(PULSAR_CMD_POWER, &[]);
-    let status = (0..2)
-        .find_map(|_| pulsar_xact(&dev, &req))
-        .and_then(|resp| parse_pulsar(&resp, &info.product));
-    let Some(mut status) = status else {
-        return ReadResult::NoResponse(info.product.clone());
-    };
-    // Best effort: the tray still works without it.
-    status.polling = pulsar_polling(&dev);
-    ReadResult::Ok(status)
+    try_each_twice(candidates, |dev, info| {
+        let resp = pulsar_xact(dev, &req)?;
+        let mut status = parse_pulsar(&resp, &with_vendor("Pulsar", info).product)?;
+        // Best effort: the tray still works without it.
+        status.polling = pulsar_polling(dev);
+        Some(status)
+    })
+    .map_or_else(|| no_response("Pulsar", candidates), ReadResult::Ok)
 }
 
 /// Send one frame and wait for the reply that echoes its command byte.
@@ -236,24 +259,23 @@ fn pulsar_polling(dev: &HidDevice) -> Option<PollingInfo> {
     })
 }
 
-fn vaxee_read(info: &HidDeviceInfo) -> ReadResult {
-    let Some(dev) = HidDevice::open(info) else {
-        return ReadResult::NoResponse(info.product.clone());
-    };
-    let query = |cmd: u8| vaxee_xact(&dev, &vaxee_request(cmd));
-    for _ in 0..2 {
-        if let (Some(bat), Some(chg)) = (query(VAXEE_CMD_BATTERY), query(VAXEE_CMD_CHARGING)) {
-            let mut status = parse_vaxee(&bat, &chg, &info.product);
-            // Best effort: the tray still works without it.
-            status.polling = query(VAXEE_CMD_RATE).and_then(|rate| {
-                let tracking = query(VAXEE_CMD_TRACKING)?;
-                parse_vaxee_polling(&rate, &tracking, info.pid)
-            });
-            return ReadResult::Ok(status);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    ReadResult::NoResponse(info.product.clone())
+/// Read the first VAXEE mouse that answers.
+fn vaxee_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
+    try_each_twice(candidates, |dev, info| {
+        let query = |cmd: u8| vaxee_xact(dev, &vaxee_request(cmd));
+        let (Some(bat), Some(chg)) = (query(VAXEE_CMD_BATTERY), query(VAXEE_CMD_CHARGING)) else {
+            std::thread::sleep(Duration::from_millis(300));
+            return None;
+        };
+        let mut status = parse_vaxee(&bat, &chg, &with_vendor("VAXEE", info).product);
+        // Best effort: the tray still works without it.
+        status.polling = query(VAXEE_CMD_RATE).and_then(|rate| {
+            let tracking = query(VAXEE_CMD_TRACKING)?;
+            parse_vaxee_polling(&rate, &tracking, info.pid)
+        });
+        Some(status)
+    })
+    .map_or_else(|| no_response("VAXEE", candidates), ReadResult::Ok)
 }
 
 /// Send one VAXEE feature request and fetch the reply the mouse leaves in the
@@ -269,7 +291,6 @@ fn vaxee_xact(dev: &HidDevice, req: &[u8]) -> Option<Vec<u8>> {
 /// Read a Pulsar XS-1 mouse through the first candidate collection that
 /// answers (interface 2 refuses the feature write outright, so it costs little).
 fn xs1_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
-    let product = with_vendor("Pulsar", candidates[0]).product;
     for info in candidates {
         let Some(dev) = HidDevice::open(info) else {
             continue;
@@ -278,6 +299,7 @@ fn xs1_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
         let Some(bat) = query(XS1_CMD_BATTERY) else {
             continue;
         };
+        let product = with_vendor("Pulsar", info).product;
         let Some(mut status) =
             query(XS1_CMD_CHARGING).and_then(|chg| parse_xs1(&bat, &chg, &product))
         else {
@@ -287,7 +309,7 @@ fn xs1_read(candidates: &[&HidDeviceInfo]) -> ReadResult {
         status.polling = query(XS1_CMD_POLLING).and_then(|r| parse_xs1_polling(&r, info.pid));
         return ReadResult::Ok(status);
     }
-    ReadResult::NoResponse(product)
+    no_response("Pulsar", candidates)
 }
 
 /// Send one XS-1 request and poll the feature buffer for its answer. A
