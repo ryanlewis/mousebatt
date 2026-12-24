@@ -46,6 +46,16 @@ impl FakeDevice {
             ..Self::new(info, Vec::new())
         }
     }
+
+    fn request(&mut self, data: &[u8]) -> bool {
+        self.sent.push(data.to_vec());
+        match self.script.pop_front() {
+            Some(Reaction::Fail) => return false,
+            Some(Reaction::Answer(reports)) => self.readable.extend(reports),
+            None => {}
+        }
+        true
+    }
 }
 
 thread_local! {
@@ -119,17 +129,5 @@ impl HidDevice {
             };
             report.filter(|r| r.first() == Some(&report_id))
         })
-    }
-}
-
-impl FakeDevice {
-    fn request(&mut self, data: &[u8]) -> bool {
-        self.sent.push(data.to_vec());
-        match self.script.pop_front() {
-            Some(Reaction::Fail) => return false,
-            Some(Reaction::Answer(reports)) => self.readable.extend(reports),
-            None => {}
-        }
-        true
     }
 }

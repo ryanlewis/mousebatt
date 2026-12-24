@@ -333,6 +333,11 @@ fn xs1_battery_reply() -> Vec<u8> {
     xs1(&[0x01, 0x08, 0x81, 0x01, 0, 0, 0x62], 0xed)
 }
 
+/// Made up: a dongle with no mouse reads `ff`.
+fn xs1_no_mouse_reply() -> Vec<u8> {
+    xs1(&[0x01, 0x08, 0x81, 0x01, 0, 0, 0xff], 0x018a)
+}
+
 /// Not charging.
 fn xs1_charging_reply() -> Vec<u8> {
     xs1(&[0x01, 0x08, 0x83, 0x01], 0x8d)
@@ -403,8 +408,6 @@ fn xs1_gives_up_on_a_sleeping_mouse() {
 
 #[test]
 fn xs1_falls_through_to_the_next_candidate() {
-    // Made up: battery `ff` = a dongle with no mouse.
-    let no_mouse = xs1(&[0x01, 0x08, 0x81, 0x01, 0, 0, 0xff], 0x018a);
     let first = |script| FakeDevice::new(xs1_info(3), script);
     let cases = [
         ("locked", FakeDevice::locked(xs1_info(3))),
@@ -415,7 +418,7 @@ fn xs1_falls_through_to_the_next_candidate() {
         ),
         (
             "no mouse",
-            first(answers(vec![no_mouse, xs1_charging_reply()])),
+            first(answers(vec![xs1_no_mouse_reply(), xs1_charging_reply()])),
         ),
     ];
     for (case, device) in cases {
@@ -427,10 +430,9 @@ fn xs1_falls_through_to_the_next_candidate() {
 
 #[test]
 fn xs1_dongle_without_a_mouse_is_no_response() {
-    let no_mouse = xs1(&[0x01, 0x08, 0x81, 0x01, 0, 0, 0xff], 0x018a); // made up
     plug_in(vec![FakeDevice::new(
         xs1_info(3),
-        answers(vec![no_mouse, xs1_charging_reply()]),
+        answers(vec![xs1_no_mouse_reply(), xs1_charging_reply()]),
     )]);
     assert_eq!(silent_device(), "Pulsar Dongle");
 }
