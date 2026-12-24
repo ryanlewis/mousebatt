@@ -23,6 +23,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   (ClearType by default), blended against the taskbar colour next to the tray.
 - On a light taskbar the icon uses dark colours (Windows light palette) instead of white,
   and it redraws when switching between light and dark mode.
+- The voltage in the tooltip always rounds halves up, so some readings show 0.01 V higher
+  (3.125 V reads 3.13 V, not 3.12 V).
 
 ### Fixed
 - **Start with Windows** is ticked only when the startup entry launches this exe. After

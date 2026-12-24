@@ -113,11 +113,11 @@ fn find_pulsar(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
 /// Pulsar XS-1 control collections, interface 3 first: interfaces 2 and 3
 /// share a descriptor and only the path tells them apart.
 fn find_xs1(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
-    let mut found: Vec<_> = devices
+    let (mut found, others): (Vec<_>, Vec<_>) = devices
         .iter()
         .filter(|d| d.vid == PULSAR_VID && d.usage_page == 0xffff && d.usage == 0x0001)
-        .collect();
-    found.sort_by_key(|d| !is_interface_3(&d.path));
+        .partition(|d| is_interface_3(&d.path));
+    found.extend(others);
     found
 }
 
@@ -915,6 +915,26 @@ mod tests {
         assert!(!is_interface_3(&path(
             r"\\?\HID#VID_3710&PID_5403&MI_02#b&21c92e6e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
         )));
+    }
+
+    #[test]
+    fn xs1_lists_interface_3_first_and_keeps_the_rest_in_order() {
+        let devices = ["&mi_02#a", "&MI_03#b", "&mi_02#c", "&mi_03#d"].map(|path| HidDeviceInfo {
+            path: path.encode_utf16().collect(),
+            vid: PULSAR_VID,
+            pid: 0x5403,
+            usage_page: 0xffff,
+            usage: 0x0001,
+            product: String::new(),
+            input_len: 0,
+            output_len: 0,
+            feature_len: 0,
+        });
+        let order: String = find_xs1(&devices)
+            .iter()
+            .map(|d| String::from_utf16_lossy(&d.path[7..]))
+            .collect();
+        assert_eq!(order, "bdac");
     }
 
     #[test]
