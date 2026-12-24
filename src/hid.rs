@@ -42,7 +42,6 @@ const VENDOR_IDS: [u16; 2] = [PULSAR_VID, VAXEE_VID];
 
 // `pid` tells receivers from cabled mice; `usage` picks the Pulsar XS-1
 // control collection.
-#[allow(dead_code)]
 pub struct HidDeviceInfo {
     pub path: Vec<u16>, // null-terminated wide string
     pub vid: u16,

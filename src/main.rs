@@ -2,7 +2,9 @@
 //! Zero-CPU design: blocked in GetMessage, woken by a coarse poll timer,
 //! device-change broadcasts, or resume-from-sleep.
 #![windows_subsystem = "windows"]
-// False positive in clippy 1.98: the thread_local! initializers below are already `const`.
+// False positive on x86_64-pc-windows-gnu: some clippy versions flag `thread_local!`
+// initializers that are already `const`. Remove once a release has the fix for
+// https://github.com/rust-lang/rust-clippy/issues/17566.
 #![allow(clippy::missing_const_for_thread_local)]
 #![warn(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
