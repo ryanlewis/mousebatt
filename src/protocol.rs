@@ -918,6 +918,26 @@ mod tests {
     }
 
     #[test]
+    fn xs1_lists_interface_3_first_and_keeps_the_rest_in_order() {
+        let devices = ["&mi_02#a", "&MI_03#b", "&mi_02#c", "&mi_03#d"].map(|path| HidDeviceInfo {
+            path: path.encode_utf16().collect(),
+            vid: PULSAR_VID,
+            pid: 0x5403,
+            usage_page: 0xffff,
+            usage: 0x0001,
+            product: String::new(),
+            input_len: 0,
+            output_len: 0,
+            feature_len: 0,
+        });
+        let order: String = find_xs1(&devices)
+            .iter()
+            .map(|d| String::from_utf16_lossy(&d.path[7..]))
+            .collect();
+        assert_eq!(order, "bdac");
+    }
+
+    #[test]
     fn vaxee_request_frame() {
         assert_eq!(vaxee_request(0x0b), [0x0e, 0xa5, 0x0b, 0x01, 0x01]);
         assert_eq!(vaxee_request(0x10)[2], 0x10);
