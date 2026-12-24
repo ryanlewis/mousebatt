@@ -5,7 +5,7 @@ The current battery percentage is drawn directly onto the tray icon.
 
 ![Tray icon showing 90% with tooltip "Pulsar 8K Dongle Gen.2 — 90% · 4.07 V"](docs/tray.png)
 
-- ~300 KB single exe, no runtime, no installer
+- ~200 KB single exe, no runtime, no installer
 - Zero CPU while idle — event-driven Win32, no polling threads
 - Pure Rust; the only dependency is [`windows-sys`](https://crates.io/crates/windows-sys) (no hidapi, no GUI framework)
 
@@ -24,13 +24,15 @@ since devices are matched by vendor ID + HID usage page rather than specific pro
 
 - Polls the mouse every 4 minutes over the vendor HID interface
 - Re-reads immediately when a USB device is plugged/unplugged (debounced) and on resume from sleep
+- With two devices of the same kind plugged in, such as an idle dongle and a mouse on its cable,
+  shows the first one that answers
 - Icon text color: normal, green = charging, red = ≤20%, gray = stale/no data. Normal is
   white on a dark taskbar and near-black on a light one; the icon follows light/dark mode
 - Digits are drawn at the tray's real pixel size with the same font and smoothing as the
   taskbar clock
 - Tooltip shows model name, percentage, charging state, polling rate, and battery voltage (Pulsar only)
-- Left-click = refresh now; right-click = menu with **Refresh**, **Polling rate**, **Icon style**,
-  **Start with Windows**, **Exit**
+- Left-click = refresh now; right-click = menu with **Refresh now**, **Polling rate**, **Icon style**,
+  **Start with Windows**, **About mousebatt**, **Exit**
 - **Icon style** picks what the icon shows: the digits alone (default), digits with a small
   battery glyph above or below, or the battery glyph alone — the glyph is filled to the
   charge level
@@ -64,6 +66,8 @@ cargo build --release
 The binary lands in `target/release/mousebatt.exe`. Run it — it lives entirely in the tray.
 Windows 11 hides new tray icons in the overflow flyout by default; drag it onto the
 taskbar (or enable it under taskbar settings) to keep it visible.
+
+`cargo test` runs the tests. They use scripted devices, so no mouse is needed.
 
 ## Notes on the hardware
 
@@ -105,7 +109,7 @@ pick from the menu. The "Start with Windows" toggle writes one value under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and the **Icon style** choice is
 saved under `HKCU\Software\mousebatt`. To match the icon to the taskbar it reads the
 colour of a few taskbar pixels next to the notification area each time it polls the
-mouse; nothing else on screen is read.
+mouse, and when the Windows colours or the display scale change; nothing else on screen is read.
 
 ## Adding a mouse
 
