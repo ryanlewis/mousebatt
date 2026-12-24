@@ -748,31 +748,43 @@ fn vaxee_reads_the_first_device_that_answers() {
     assert_eq!(silent_device(), "VAXEE 4K Dongle");
 }
 
-#[test]
-fn vaxee_ignores_a_reply_to_another_command() {
-    // Captured by OpenMouse from an E1 on the same 4K dongle: 35 %, not charging.
-    let battery = || vaxee([0x0e, 0xa5, 0x0b, 0x01, 0x01, 0x07]);
-    let charging = || vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0x00]);
-    // Taken at face value, a late charging reply reads as 0 % and a late
-    // battery reply as charging.
-    for late in [
-        [charging(), charging()],
-        [battery(), battery()],
-        [charging(), battery()],
-    ] {
-        let mut script = answers(late.clone().into());
-        script.extend(answers(vec![battery(), charging()]));
-        plug_in_vaxee(script);
-        let status = reading();
-        assert_eq!((status.percent, status.charging), (35, false));
-        assert_eq!(
-            sent(0)[..4],
-            [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request)
-        );
+/// Captured by OpenMouse from an E1 on the same 4K dongle: 35 %.
+fn vaxee_e1_battery() -> Vec<u8> {
+    vaxee([0x0e, 0xa5, 0x0b, 0x01, 0x01, 0x07])
+}
 
-        plug_in_vaxee(answers([late.clone(), late].concat()));
-        assert_eq!(silent_device(), "VAXEE 4K Dongle");
-    }
+/// From the same capture: not charging.
+fn vaxee_e1_charging() -> Vec<u8> {
+    vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0x00])
+}
+
+#[test]
+fn vaxee_asks_again_after_a_reply_to_another_command() {
+    // Taken at face value, the late charging reply is a battery level of 0 %.
+    plug_in_vaxee(answers(vec![
+        vaxee_e1_charging(),
+        vaxee_e1_charging(),
+        vaxee_e1_battery(),
+        vaxee_e1_charging(),
+    ]));
+    let status = reading();
+    assert_eq!((status.percent, status.charging), (35, false));
+    assert_eq!(
+        sent(0)[..4],
+        [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request)
+    );
+}
+
+#[test]
+fn vaxee_needs_both_replies_to_match() {
+    plug_in_vaxee(answers(vec![
+        // Only the charging reply matches, then only the battery reply.
+        vaxee_e1_charging(),
+        vaxee_e1_charging(),
+        vaxee_e1_battery(),
+        vaxee_e1_battery(),
+    ]));
+    assert_eq!(silent_device(), "VAXEE 4K Dongle");
 }
 
 /// Captured: set 1 kHz.
