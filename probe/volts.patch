@@ -1,0 +1,14 @@
+diff --git a/src/main.rs b/src/main.rs
+index b468a20..9e5a373 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -416,7 +416,8 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
+                 tip.push_str(" (charging)");
+             }
+             if let Some(mv) = s.voltage_mv {
+-                tip.push_str(&format!(" · {:.2} V", mv as f32 / 1000.0));
++                let cv = (u32::from(mv) + 5) / 10; // rounded to 0.01 V
++                tip.push_str(&format!(" · {}.{:02} V", cv / 100, cv % 100));
+             }
+             if let Some(p) = s.polling {
+                 tip.push_str(&format!(" · {} Hz", p.hz));

@@ -1,0 +1,13 @@
+diff --git a/src/main.rs b/src/main.rs
+index b468a20..367c927 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -749,7 +749,7 @@ fn autostart_command() -> Option<String> {
+ /// Whether a stored Run-key command launches `command`. Quotes are optional
+ /// and paths are case-insensitive on Windows.
+ fn is_same_command(stored: &str, command: &str) -> bool {
+-    let norm = |s: &str| s.trim().trim_matches('"').to_lowercase();
++    let norm = |s: &str| s.trim().trim_matches('"').chars().flat_map(char::to_lowercase).collect::<String>();
+     norm(stored) == norm(command)
+ }
+ 

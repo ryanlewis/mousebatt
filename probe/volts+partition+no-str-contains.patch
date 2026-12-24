@@ -1,0 +1,55 @@
+diff --git a/src/main.rs b/src/main.rs
+index b468a20..9e5a373 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -416,7 +416,8 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
+                 tip.push_str(" (charging)");
+             }
+             if let Some(mv) = s.voltage_mv {
+-                tip.push_str(&format!(" · {:.2} V", mv as f32 / 1000.0));
++                let cv = (u32::from(mv) + 5) / 10; // rounded to 0.01 V
++                tip.push_str(&format!(" · {}.{:02} V", cv / 100, cv % 100));
+             }
+             if let Some(p) = s.polling {
+                 tip.push_str(&format!(" · {} Hz", p.hz));
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 19365b9..a922ef7 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -113,18 +113,19 @@ fn find_pulsar(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
+ /// Pulsar XS-1 control collections, interface 3 first: interfaces 2 and 3
+ /// share a descriptor and only the path tells them apart.
+ fn find_xs1(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
+-    let mut found: Vec<_> = devices
++    let (mut found, others): (Vec<_>, Vec<_>) = devices
+         .iter()
+         .filter(|d| d.vid == PULSAR_VID && d.usage_page == 0xffff && d.usage == 0x0001)
+-        .collect();
+-    found.sort_by_key(|d| !is_interface_3(&d.path));
++        .partition(|d| is_interface_3(&d.path));
++    found.extend(others);
+     found
+ }
+ 
+ fn is_interface_3(path: &[u16]) -> bool {
+     String::from_utf16_lossy(path)
+-        .to_ascii_lowercase()
+-        .contains("&mi_03")
++        .as_bytes()
++        .windows(6)
++        .any(|w| w.eq_ignore_ascii_case(b"&mi_03"))
+ }
+ 
+ fn find_vaxee(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
+@@ -172,8 +173,9 @@ fn set_vaxee_polling(info: &HidDeviceInfo, hz: u16) -> bool {
+ fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
+     let product = if info
+         .product
+-        .to_ascii_lowercase()
+-        .contains(&vendor.to_ascii_lowercase())
++        .as_bytes()
++        .windows(vendor.len())
++        .any(|w| w.eq_ignore_ascii_case(vendor.as_bytes()))
+     {
+         info.product.clone()
+     } else {

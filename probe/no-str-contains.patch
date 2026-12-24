@@ -1,0 +1,28 @@
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 19365b9..f49e79e 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -123,8 +123,9 @@ fn find_xs1(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
+ 
+ fn is_interface_3(path: &[u16]) -> bool {
+     String::from_utf16_lossy(path)
+-        .to_ascii_lowercase()
+-        .contains("&mi_03")
++        .as_bytes()
++        .windows(6)
++        .any(|w| w.eq_ignore_ascii_case(b"&mi_03"))
+ }
+ 
+ fn find_vaxee(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
+@@ -172,8 +173,9 @@ fn set_vaxee_polling(info: &HidDeviceInfo, hz: u16) -> bool {
+ fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
+     let product = if info
+         .product
+-        .to_ascii_lowercase()
+-        .contains(&vendor.to_ascii_lowercase())
++        .as_bytes()
++        .windows(vendor.len())
++        .any(|w| w.eq_ignore_ascii_case(vendor.as_bytes()))
+     {
+         info.product.clone()
+     } else {
