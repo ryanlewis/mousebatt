@@ -34,9 +34,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   way now triggers another read straight after it. Before, the tray could stay out of date
   until the next 4-minute poll. A polling rate picked during a read could be held up the
   same way.
-- With two devices of the same vendor plugged in, such as an idle dongle and a mouse on its
-  cable, mousebatt reads the one that answers and shows that one's name. Before,
-  it could report "not responding" or show the dongle's name.
+- With two devices of the same kind (vendor and protocol) plugged in, such as an idle dongle
+  and a mouse on its cable, mousebatt reads the one that answers and shows that one's name.
+  Before, it could report "not responding" or show the dongle's name.
 - A **Polling rate** pick only ever goes to the mouse whose rates the menu showed. The
   submenu goes away while that mouse is unplugged and nothing else has answered.
 - A stale tooltip names the mouse its percentage came from.
