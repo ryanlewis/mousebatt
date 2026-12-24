@@ -139,23 +139,7 @@ fn find_vaxee(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
         .collect()
 }
 
-/// First success of `attempt` over the candidates that open, in order, trying
-/// each at most twice. An idle dongle stays listed while its mouse is on the
-/// cable, and only a timeout tells it from a sleeping mouse. So every device
-/// gets one attempt before any gets a second: the idle one then costs a single
-/// timeout. All stay open, so a late reply is still there for the second.
-fn try_each_twice<T>(
-    candidates: &[&HidDeviceInfo],
-    attempt: impl Fn(&HidDevice, &HidDeviceInfo) -> Option<T>,
-) -> Option<T> {
-    let open: Vec<_> = candidates
-        .iter()
-        .filter_map(|&info| Some((HidDevice::open(info)?, info)))
-        .collect();
-    (0..2).find_map(|_| open.iter().find_map(|(dev, info)| attempt(dev, info)))
-}
-
-/// Write `hz` into the active profile of the first Pulsar mouse to accept it.
+/// Write `hz` into the active profile of a Pulsar mouse.
 fn set_pulsar_polling(candidates: &[&HidDeviceInfo], hz: u16) -> bool {
     let Some(code) = pulsar_rate_code(hz) else {
         return false;
@@ -205,6 +189,22 @@ fn with_vendor(vendor: &str, info: &HidDeviceInfo) -> HidDeviceInfo {
         path: info.path.clone(),
         ..*info
     }
+}
+
+/// First success of `attempt` over the candidates that open, in order, trying
+/// each at most twice. An idle dongle stays listed while its mouse is on the
+/// cable, and only a timeout tells it from a sleeping mouse. So every device
+/// gets one attempt before any gets a second: the idle one then costs a single
+/// timeout. All stay open, so a late reply is still there for the second.
+fn try_each_twice<T>(
+    candidates: &[&HidDeviceInfo],
+    attempt: impl Fn(&HidDevice, &HidDeviceInfo) -> Option<T>,
+) -> Option<T> {
+    let open: Vec<_> = candidates
+        .iter()
+        .filter_map(|&info| Some((HidDevice::open(info)?, info)))
+        .collect();
+    (0..2).find_map(|_| open.iter().find_map(|(dev, info)| attempt(dev, info)))
 }
 
 /// Nothing answered: name the first candidate.
