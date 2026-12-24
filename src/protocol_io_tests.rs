@@ -749,17 +749,30 @@ fn vaxee_reads_the_first_device_that_answers() {
 }
 
 #[test]
-fn vaxee_accepts_a_reply_to_another_command() {
-    // Current behaviour, not a goal: a stale charging reply (0) to the battery
-    // query is taken for 0 %.
-    let not_charging = vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0]); // made up
-    plug_in_vaxee(vec![
-        Answer(vec![not_charging.clone()]),
-        Answer(vec![not_charging]),
-        Fail,
-    ]);
-    let status = reading();
-    assert_eq!((status.percent, rates(&status)), (0, None));
+fn vaxee_ignores_a_reply_to_another_command() {
+    // Captured by OpenMouse from an E1 on the same 4K dongle: 35 %, not charging.
+    let battery = || vaxee([0x0e, 0xa5, 0x0b, 0x01, 0x01, 0x07]);
+    let charging = || vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0x00]);
+    // Taken at face value, a late charging reply reads as 0 % and a late
+    // battery reply as charging.
+    for late in [
+        [charging(), charging()],
+        [battery(), battery()],
+        [charging(), battery()],
+    ] {
+        let mut script = answers(late.clone().into());
+        script.extend(answers(vec![battery(), charging()]));
+        plug_in_vaxee(script);
+        let status = reading();
+        assert_eq!((status.percent, status.charging), (35, false));
+        assert_eq!(
+            sent(0)[..4],
+            [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request)
+        );
+
+        plug_in_vaxee(answers([late.clone(), late].concat()));
+        assert_eq!(silent_device(), "VAXEE 4K Dongle");
+    }
 }
 
 /// Captured: set 1 kHz.
