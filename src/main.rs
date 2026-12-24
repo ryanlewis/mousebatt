@@ -6,9 +6,16 @@
 #![allow(clippy::missing_const_for_thread_local)]
 #![warn(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
+#[cfg(not(test))]
+mod hid;
+// Tests swap the raw Win32 device access for a scripted fake.
+#[cfg(test)]
+#[path = "fake_hid.rs"]
 mod hid;
 mod icon;
 mod protocol;
+#[cfg(test)]
+mod protocol_io_tests;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
