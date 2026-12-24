@@ -864,6 +864,11 @@ mod tests {
         assert!(t.contains("https://github.com/ryanlewis/mousebatt"));
     }
 
+    #[test]
+    fn wide_is_nul_terminated_utf16() {
+        assert_eq!(wide("a…"), [0x61, 0x2026, 0]);
+    }
+
     fn reading(percent: u8, charging: bool, mv: Option<u16>) -> BatteryStatus {
         BatteryStatus {
             percent,

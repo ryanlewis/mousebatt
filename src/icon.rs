@@ -779,10 +779,14 @@ mod tests {
     }
 
     #[test]
-    fn light_palette_differs_from_dark() {
-        for c in [COLOR_NORMAL, COLOR_LOW, COLOR_CHARGING, COLOR_STALE] {
-            assert_ne!(light_variant(c), c, "{c:06X}");
-        }
+    fn light_variant_is_the_windows_light_palette() {
+        // As 0xRRGGBB, the way the palette is documented.
+        let light = |c| colorref_pixel(light_variant(c));
+        assert_eq!(light(COLOR_NORMAL), 0x1A1A1A);
+        assert_eq!(light(COLOR_LOW), 0xC42B1C);
+        assert_eq!(light(COLOR_CHARGING), 0x0F7B0F);
+        assert_eq!(light(COLOR_STALE), 0x707070);
+        assert_eq!(light_variant(0x00123456), 0x00123456, "not in the palette");
     }
 
     #[test]
@@ -829,6 +833,11 @@ mod tests {
             255,
             "full coverage is opaque"
         );
+        assert_eq!(
+            unblend([50; 3], [100; 3], [0; 3]),
+            0x80646464,
+            "half coverage is half transparent, in the text colour"
+        );
     }
 
     #[test]
@@ -866,7 +875,7 @@ mod tests {
         );
         assert_eq!(geometry(IconStyle::Digits), (3, 0, 0, 0, 0, 16, 14, 10));
         assert_eq!(geometry(IconStyle::GlyphOnly), (1, 4, 13, 8, 0, 0, 0, 0));
-        for size in [16, 20, 24, 32, 40, 48] {
+        for size in 16..=256 {
             for s in IconStyle::ALL {
                 let l = layout(size, s);
                 assert!(
@@ -890,6 +899,10 @@ mod tests {
                     let bottom = size - (l.body_y + l.body_h);
                     assert_eq!(l.body_x, right, "{size}: glyph off-centre horizontally");
                     assert_eq!(l.body_y, bottom, "{size}: glyph off-centre vertically");
+                    assert!(
+                        (l.body_h * 10 - l.body_w * 6).abs() <= 10,
+                        "{size}: glyph not 10:6"
+                    );
                 }
                 let gap = match s {
                     IconStyle::Digits | IconStyle::GlyphOnly => continue,
@@ -915,67 +928,76 @@ mod tests {
         assert_eq!(fill_width(6, Some(255)), 6);
     }
 
+    /// The glyph `paint_battery` draws, a string per pixel row: `.` taskbar,
+    /// `o` outline and terminal, `#` fill. Equal rows are collapsed to a count.
+    fn picture(size: i32, style: IconStyle, percent: u8) -> Vec<(usize, String)> {
+        // Red on a tinted taskbar, so no two channels of a colour are equal.
+        let (fg, bg) = (LIGHT_LOW, 0x00E1DAD7);
+        let mut px = vec![colorref_pixel(bg); (size * size) as usize];
+        paint_battery(&mut px, size, &layout(size, style), Some(percent), fg, bg);
+        let mut rows: Vec<(usize, String)> = Vec::new();
+        for row in px.chunks(size as usize) {
+            let row = row
+                .iter()
+                .map(|&p| match p {
+                    0x00D7DAE1 => '.',
+                    0x00C7453A => 'o', // 85% of the way from the taskbar to the red
+                    0x00C42B1C => '#',
+                    other => panic!("unexpected colour {other:08X}"),
+                })
+                .collect();
+            match rows.last_mut() {
+                Some((n, last)) if *last == row => *n += 1,
+                _ => rows.push((1, row)),
+            }
+        }
+        rows
+    }
+
+    fn rows<const N: usize>(expected: [(usize, &str); N]) -> Vec<(usize, String)> {
+        expected.map(|(n, row)| (n, row.to_string())).to_vec()
+    }
+
     #[test]
-    fn battery_glyph_pixels_at_16px() {
-        let (fg, bg) = (LIGHT_NORMAL, LIGHT_TASKBAR);
-        let fill = colorref_pixel(bg);
-        let mut px = vec![fill; 256];
-        paint_battery(
-            &mut px,
-            16,
-            &layout(16, IconStyle::DigitsGlyphBelow),
-            Some(70),
-            fg,
-            bg,
-        );
-        let at = |x: usize, y: usize| px[y * 16 + x];
-        let outline = at(3, 10);
-        assert_ne!(outline, fill);
-        for (x, y) in [(12, 10), (3, 15), (12, 15), (13, 11), (13, 14)] {
-            assert_eq!(at(x, y), outline, "outline/terminal at ({x},{y})");
-        }
-        for (x, y) in [(13, 10), (13, 15), (2, 13), (14, 13)] {
-            assert_eq!(at(x, y), fill, "background at ({x},{y})");
-        }
-        // 70% of the 8-px inside is 6 px.
-        assert_eq!(at(4, 13), colorref_pixel(fg));
-        assert_eq!(at(9, 13), colorref_pixel(fg));
-        assert_eq!(at(10, 13), fill);
-        assert!(
-            px[..16 * 10].iter().all(|&p| p == fill),
-            "glyph stays below the text"
+    fn small_glyph_at_16px() {
+        assert_eq!(
+            picture(16, IconStyle::DigitsGlyphBelow, 70),
+            rows([
+                (10, "................"),
+                (1, "...oooooooooo..."),
+                (4, "...o######..oo.."),
+                (1, "...oooooooooo..."),
+            ])
         );
     }
 
-    /// The glyph-only icon at 16 px: outline and terminal present, the inside
-    /// filled to exactly `fill_width` of the 11-px interior. (That the digit
-    /// text is never drawn in this style is a property of `battery_icon`,
-    /// which this hermetic test does not call.)
+    // Empty, because the fill would paint over an outline that is too thick.
     #[test]
-    fn glyph_only_pixels_at_16px() {
-        let (fg, bg) = (LIGHT_NORMAL, LIGHT_TASKBAR);
-        let fill = colorref_pixel(bg);
-        let solid = colorref_pixel(fg);
-        let l = layout(16, IconStyle::GlyphOnly);
-        let at = |px: &[u32], x: usize, y: usize| px[y * 16 + x];
+    fn empty_lone_glyph_at_16px() {
+        assert_eq!(
+            picture(16, IconStyle::GlyphOnly, 0),
+            rows([
+                (4, "................"),
+                (1, ".ooooooooooooo.."),
+                (6, ".o...........oo."),
+                (1, ".ooooooooooooo.."),
+                (4, "................"),
+            ])
+        );
+    }
 
-        let mut px = vec![fill; 256];
-        paint_battery(&mut px, 16, &l, Some(0), fg, bg);
-        let outline = at(&px, 1, 4);
-        assert_ne!(outline, fill);
-        assert_eq!(at(&px, 0, 8), fill, "1-px margin left of the body");
-        assert_eq!(at(&px, 14, 8), outline, "terminal");
-        assert_eq!(at(&px, 15, 8), fill, "1-px margin right of the terminal");
-        assert_eq!(at(&px, 2, 8), fill, "no fill at 0%");
-
-        let mut px = vec![fill; 256];
-        paint_battery(&mut px, 16, &l, Some(50), fg, bg);
-        assert_eq!(at(&px, 7, 8), solid, "inside filled up to 50%");
-        assert_eq!(at(&px, 8, 8), fill, "inside empty past 50%");
-
-        let mut px = vec![fill; 256];
-        paint_battery(&mut px, 16, &l, Some(100), fg, bg);
-        assert_eq!(at(&px, 12, 8), solid, "inside full at 100%");
+    #[test]
+    fn lone_glyph_at_32px_has_2px_lines() {
+        assert_eq!(
+            picture(32, IconStyle::GlyphOnly, 50),
+            rows([
+                (8, "................................"),
+                (2, "..oooooooooooooooooooooooooo...."),
+                (12, "..oo###########...........oooo.."),
+                (2, "..oooooooooooooooooooooooooo...."),
+                (8, "................................"),
+            ])
+        );
     }
 
     /// `text` at `size` px on a light taskbar stays within the layout's text
