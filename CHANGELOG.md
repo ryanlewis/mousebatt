@@ -28,6 +28,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - **Start with Windows** is ticked only when the startup entry launches this exe. After
   moving or rebuilding mousebatt in another folder it reads as off, and one click points
   the entry at the new location (previously it stayed ticked on the stale path).
+- Plugging or unplugging the mouse, or resuming from sleep, while a read is already under
+  way now triggers another read straight after it. Before, the tray could stay out of date
+  until the next 4-minute poll. A polling rate picked during a read could be held up the
+  same way.
 
 ## [0.2.0] - 2026-09-12
 

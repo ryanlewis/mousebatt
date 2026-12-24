@@ -14,7 +14,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use icon::{Hicon, IconStyle};
 use protocol::{read_battery, set_polling, BatteryStatus, ReadResult};
@@ -68,7 +69,7 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_DPICHANGED: u32 = 0x02E0;
 
-static POLLING: AtomicBool = AtomicBool::new(false);
+static POLL_GATE: Mutex<PollGate> = Mutex::new(PollGate::new());
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 /// Polling rate the user picked from the menu, applied by the next poll
 /// thread before it reads the battery (0 = nothing pending).
@@ -159,7 +160,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             );
             // SAFETY: plain handle + id arguments; no callback pointer.
             unsafe { SetTimer(hwnd, TIMER_POLL, POLL_INTERVAL_MS, None) };
-            start_poll(hwnd);
+            start_poll(hwnd, IfBusy::Skip);
             0
         }
         WM_TIMER => {
@@ -169,11 +170,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // WM_DEVICECHANGE or power broadcast is sent for that, so
                 // without this the tray would sit stale until a manual
                 // refresh.
-                start_poll(hwnd);
+                start_poll(hwnd, IfBusy::Skip);
             } else if wparam == TIMER_DEBOUNCE {
                 // SAFETY: plain handle + id arguments.
                 unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
-                start_poll(hwnd);
+                start_poll(hwnd, IfBusy::RunAgain);
             } else if wparam == TIMER_THEME {
                 // SAFETY: plain handle + id arguments.
                 unsafe { KillTimer(hwnd, TIMER_THEME) };
@@ -240,7 +241,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WMAPP_TRAY => match (lparam & 0xffff) as u32 {
             WM_LBUTTONUP => {
-                start_poll(hwnd);
+                start_poll(hwnd, IfBusy::Skip);
                 0
             }
             WM_RBUTTONUP => {
@@ -266,7 +267,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     "mousebatt — reading…",
                     true,
                 );
-                start_poll(hwnd);
+                start_poll(hwnd, IfBusy::Skip);
                 return 0;
             }
             // SAFETY: forwarding the exact arguments we were called with.
@@ -275,8 +276,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-fn start_poll(hwnd: HWND) {
-    if POLLING.swap(true, Ordering::SeqCst) {
+fn start_poll(hwnd: HWND, if_busy: IfBusy) {
+    if !POLL_GATE.lock().unwrap().request(if_busy) {
         return; // a poll is already in flight
     }
     let hwnd_addr = hwnd as usize;
@@ -295,8 +296,10 @@ fn start_poll(hwnd: HWND) {
             // SAFETY: the post failed (window gone), so nobody else has seen
             // the pointer; reclaiming it here frees it exactly once.
             drop(unsafe { Box::from_raw(result) });
+            // `on_poll_done` will not run, so free the gate here or no later
+            // poll could start.
+            POLL_GATE.lock().unwrap().finish();
         }
-        POLLING.store(false, Ordering::SeqCst);
         // The taskbar colour is refreshed only after the result is posted: a
         // screen read can stall (fullscreen transitions, the lock screen) and
         // must never gate the battery read, and a failed read can cost the
@@ -324,6 +327,9 @@ fn redraw_worker(hwnd: HWND) {
 }
 
 fn on_poll_done(hwnd: HWND, result: ReadResult) {
+    // Done here, not by the worker after its post: this could run first, and
+    // the `start_poll` below would then be refused.
+    let run_again = POLL_GATE.lock().unwrap().finish();
     let last_pct = LAST_GOOD.with(|g| g.borrow().as_ref().map(|s| s.percent));
     let view = tray_view(&result, last_pct);
     update_tray(hwnd, view.percent, &view.text, view.color, &view.tip, false);
@@ -334,9 +340,51 @@ fn on_poll_done(hwnd: HWND, result: ReadResult) {
         ReadResult::NoDevice => LAST_GOOD.with(|g| *g.borrow_mut() = None),
         ReadResult::NoResponse(_) => {}
     }
-    // A rate picked while this poll was in flight is still waiting.
-    if REQUESTED_HZ.load(Ordering::SeqCst) != 0 {
-        start_poll(hwnd);
+    // The mouse may have changed since this poll read it, or a rate picked
+    // while it was in flight is still waiting.
+    if run_again || REQUESTED_HZ.load(Ordering::SeqCst) != 0 {
+        start_poll(hwnd, IfBusy::Skip);
+    }
+}
+
+/// What to do with a poll request that arrives while a poll is in flight.
+#[derive(Clone, Copy, PartialEq)]
+enum IfBusy {
+    /// Drop it: the result about to land is fresh enough.
+    Skip,
+    /// Poll once more afterwards: the poll in flight may have read the mouse
+    /// before whatever prompted this request.
+    RunAgain,
+}
+
+/// Allows one poll at a time (pure; unit-tested).
+struct PollGate {
+    in_flight: bool,
+    run_again: bool,
+}
+
+impl PollGate {
+    const fn new() -> Self {
+        PollGate {
+            in_flight: false,
+            run_again: false,
+        }
+    }
+
+    /// Returns whether the caller should start a poll now.
+    fn request(&mut self, if_busy: IfBusy) -> bool {
+        if self.in_flight {
+            self.run_again |= if_busy == IfBusy::RunAgain;
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    /// The poll in flight is over. Returns whether to start another.
+    fn finish(&mut self) -> bool {
+        self.in_flight = false;
+        std::mem::take(&mut self.run_again)
     }
 }
 
@@ -531,7 +579,7 @@ fn show_menu(hwnd: HWND) {
         cmd
     };
     match cmd as usize {
-        MENU_REFRESH => start_poll(hwnd),
+        MENU_REFRESH => start_poll(hwnd, IfBusy::Skip),
         MENU_AUTOSTART => set_autostart(!autostart),
         MENU_ABOUT => show_about(hwnd),
         MENU_EXIT => {
@@ -552,7 +600,7 @@ fn show_menu(hwnd: HWND) {
                 .and_then(|i| polling?.rates.get(i))
             {
                 REQUESTED_HZ.store(hz, Ordering::SeqCst);
-                start_poll(hwnd);
+                start_poll(hwnd, IfBusy::Skip);
             }
         }
     }
@@ -798,6 +846,28 @@ mod tests {
             });
         }
         assert_eq!(tray_view(&r, None).tip, "X3 — 85% · 3.91 V · 4000 Hz");
+    }
+
+    #[test]
+    fn poll_gate_runs_one_poll_at_a_time() {
+        let mut g = PollGate::new();
+        assert!(g.request(IfBusy::Skip));
+        assert!(!g.request(IfBusy::Skip));
+        assert!(!g.finish(), "a skipped request is not re-run");
+        assert!(g.request(IfBusy::RunAgain), "free again once finished");
+        assert!(!g.finish(), "a request that started a poll is not re-run");
+    }
+
+    #[test]
+    fn poll_gate_reruns_once_for_requests_made_during_a_poll() {
+        let mut g = PollGate::new();
+        assert!(g.request(IfBusy::Skip));
+        assert!(!g.request(IfBusy::RunAgain));
+        assert!(!g.request(IfBusy::RunAgain));
+        assert!(!g.request(IfBusy::Skip), "must not cancel the re-run");
+        assert!(g.finish());
+        assert!(g.request(IfBusy::Skip));
+        assert!(!g.finish(), "the re-run must not repeat itself");
     }
 
     #[test]
