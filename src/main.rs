@@ -416,7 +416,8 @@ fn tray_view(result: &ReadResult, last_pct: Option<u8>) -> TrayView {
                 tip.push_str(" (charging)");
             }
             if let Some(mv) = s.voltage_mv {
-                tip.push_str(&format!(" · {:.2} V", mv as f32 / 1000.0));
+                let cv = (u32::from(mv) + 5) / 10; // rounded to 0.01 V
+                tip.push_str(&format!(" · {}.{:02} V", cv / 100, cv % 100));
             }
             if let Some(p) = s.polling {
                 tip.push_str(&format!(" · {} Hz", p.hz));
@@ -894,6 +895,17 @@ mod tests {
         assert_eq!(v.text, "85");
         assert_eq!(v.color, icon::COLOR_NORMAL);
         assert_eq!(v.tip, "X3 — 85% · 3.91 V");
+    }
+
+    #[test]
+    fn voltage_is_rounded_to_two_decimals() {
+        for mv in 0..=u16::MAX {
+            // Halves always round up, which `{:.2}` on an f32 does not do.
+            let near = u32::from(mv) + u32::from(mv % 10 == 5);
+            let volts = format!("{:.2}", near as f32 / 1000.0);
+            let tip = tray_view(&status(85, false, Some(mv)), None).tip;
+            assert_eq!(tip, format!("X3 — 85% · {volts} V"), "{mv} mV");
+        }
     }
 
     #[test]

@@ -113,11 +113,11 @@ fn find_pulsar(devices: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
 /// Pulsar XS-1 control collections, interface 3 first: interfaces 2 and 3
 /// share a descriptor and only the path tells them apart.
 fn find_xs1(devices: &[HidDeviceInfo]) -> Vec<&HidDeviceInfo> {
-    let mut found: Vec<_> = devices
+    let (mut found, others): (Vec<_>, Vec<_>) = devices
         .iter()
         .filter(|d| d.vid == PULSAR_VID && d.usage_page == 0xffff && d.usage == 0x0001)
-        .collect();
-    found.sort_by_key(|d| !is_interface_3(&d.path));
+        .partition(|d| is_interface_3(&d.path));
+    found.extend(others);
     found
 }
 
