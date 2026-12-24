@@ -748,18 +748,43 @@ fn vaxee_reads_the_first_device_that_answers() {
     assert_eq!(silent_device(), "VAXEE 4K Dongle");
 }
 
+/// Captured by OpenMouse from an E1 on the same 4K dongle: 35 %.
+fn vaxee_e1_battery() -> Vec<u8> {
+    vaxee([0x0e, 0xa5, 0x0b, 0x01, 0x01, 0x07])
+}
+
+/// From the same capture: not charging.
+fn vaxee_e1_charging() -> Vec<u8> {
+    vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0x00])
+}
+
 #[test]
-fn vaxee_accepts_a_reply_to_another_command() {
-    // Current behaviour, not a goal: a stale charging reply (0) to the battery
-    // query is taken for 0 %.
-    let not_charging = vaxee([0x0e, 0xa5, 0x10, 0x01, 0x01, 0]); // made up
-    plug_in_vaxee(vec![
-        Answer(vec![not_charging.clone()]),
-        Answer(vec![not_charging]),
-        Fail,
-    ]);
+fn vaxee_asks_again_after_a_reply_to_another_command() {
+    // Taken at face value, the late charging reply is a battery level of 0 %.
+    plug_in_vaxee(answers(vec![
+        vaxee_e1_charging(),
+        vaxee_e1_charging(),
+        vaxee_e1_battery(),
+        vaxee_e1_charging(),
+    ]));
     let status = reading();
-    assert_eq!((status.percent, rates(&status)), (0, None));
+    assert_eq!((status.percent, status.charging), (35, false));
+    assert_eq!(
+        sent(0)[..4],
+        [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request)
+    );
+}
+
+#[test]
+fn vaxee_needs_both_replies_to_match() {
+    plug_in_vaxee(answers(vec![
+        // Only the charging reply matches, then only the battery reply.
+        vaxee_e1_charging(),
+        vaxee_e1_charging(),
+        vaxee_e1_battery(),
+        vaxee_e1_battery(),
+    ]));
+    assert_eq!(silent_device(), "VAXEE 4K Dongle");
 }
 
 /// Captured: set 1 kHz.

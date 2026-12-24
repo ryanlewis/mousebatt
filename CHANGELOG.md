@@ -40,6 +40,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - A **Polling rate** pick only ever goes to the mouse whose rates the menu showed. The
   submenu goes away while that mouse is unplugged and nothing else has answered.
 - A stale tooltip names the mouse its percentage came from.
+- VAXEE: a reply left over from an earlier command is ignored and the question asked again.
+  Before, it could show as a wrong battery level, such as 0%, or as charging.
 
 ## [0.2.0] - 2026-09-12
 

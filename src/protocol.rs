@@ -302,7 +302,7 @@ fn vaxee_xact(dev: &HidDevice, req: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     std::thread::sleep(Duration::from_millis(100));
-    vaxee_valid(dev.get_feature(VAXEE_REPORT_ID)?)
+    vaxee_valid(dev.get_feature(VAXEE_REPORT_ID)?, req[2])
 }
 
 /// Read a Pulsar XS-1 mouse through the first candidate collection that
@@ -600,9 +600,10 @@ fn vaxee_write_request(cmd: u8, data: &[u8]) -> Vec<u8> {
     req
 }
 
-/// A VAXEE reply is valid only when the mouse echoed a non-zero cmd byte.
-fn vaxee_valid(resp: Vec<u8>) -> Option<Vec<u8>> {
-    if resp.len() < 6 || resp[2] == 0 {
+/// A VAXEE reply is valid only when it echoes the cmd byte that was sent: the
+/// feature buffer can still hold the answer to an earlier command.
+fn vaxee_valid(resp: Vec<u8>, cmd: u8) -> Option<Vec<u8>> {
+    if resp.len() < 6 || resp[2] != cmd {
         return None;
     }
     Some(resp)
@@ -1001,10 +1002,10 @@ mod tests {
 
     #[test]
     fn vaxee_valid_requires_echoed_cmd_and_length() {
-        assert!(vaxee_valid(vaxee_reply(0x0b, 10)).is_some());
-        assert!(vaxee_valid(vaxee_reply(0x00, 10)).is_none());
-        assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1]).is_none());
-        assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1, 10]).is_some());
+        assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1, 10], 0x0b).is_some());
+        assert!(vaxee_valid(vaxee_reply(0x00, 10), 0x0b).is_none());
+        assert!(vaxee_valid(vaxee_reply(0x10, 10), 0x0b).is_none());
+        assert!(vaxee_valid(vec![0x0e, 0xa5, 0x0b, 1, 1], 0x0b).is_none());
     }
 
     #[test]
