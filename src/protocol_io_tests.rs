@@ -2,9 +2,9 @@
 //! public entry points against the scripted devices in `fake_hid`. Replies are
 //! the captures quoted in `protocol`'s own tests unless marked as made up.
 use crate::hid::Reaction::{Answer, Fail};
-use crate::hid::{plug_in, sent, FakeDevice, HidDeviceInfo, Reaction, PULSAR_VID, VAXEE_VID};
+use crate::hid::{sent, FakeDevice, HidDeviceInfo, Reaction, PULSAR_VID, VAXEE_VID};
 use crate::protocol::{
-    read_battery, set_polling, BatteryStatus, ReadResult, PULSAR_RATES, VAXEE_RATES,
+    read_battery, set_polling, BatteryStatus, ReadResult, LAST_DEVICE, PULSAR_RATES, VAXEE_RATES,
 };
 use std::time::{Duration, Instant};
 
@@ -67,10 +67,27 @@ fn vaxee_info() -> HidDeviceInfo {
 fn vaxee_cabled_info() -> HidDeviceInfo {
     HidDeviceInfo {
         product: "XE-S".into(),
-        path: vec![1, 0],
+        path: vec![2, 0],
         pid: 0x1008,
         ..vaxee_info()
     }
+}
+
+/// Plug in `devices`, none of which has been read before.
+fn plug_in(devices: Vec<FakeDevice>) {
+    LAST_DEVICE.set(None);
+    crate::hid::plug_in(devices);
+}
+
+/// Make `info` the device that gave the last good reading.
+fn last_read(info: &HidDeviceInfo) {
+    LAST_DEVICE.set(Some(info.path.clone()));
+}
+
+/// `set_polling` with `info` as the last device read.
+fn set_polling_of(info: &HidDeviceInfo, hz: u16) -> bool {
+    last_read(info);
+    set_polling(hz)
 }
 
 fn answers(reports: Vec<Vec<u8>>) -> Vec<Reaction> {
@@ -125,17 +142,15 @@ fn near_misses_are_ignored() {
         (PULSAR_VID, 0xffff, 2),
     ];
     for (vid, page, usage) in cases {
-        plug_in(vec![FakeDevice::new(
-            HidDeviceInfo {
-                output_len: 17,
-                feature_len: 65,
-                ..device("near miss", (vid, 1), (page, usage), "Other")
-            },
-            vec![],
-        )]);
+        let info = || HidDeviceInfo {
+            output_len: 17,
+            feature_len: 65,
+            ..device("near miss", (vid, 1), (page, usage), "Other")
+        };
+        plug_in(vec![FakeDevice::new(info(), vec![])]);
         let case = format!("{vid:04x} {page:04x}:{usage:04x}");
         assert!(matches!(read_battery(), ReadResult::NoDevice), "{case}");
-        assert!(!set_polling(1000), "{case}");
+        assert!(!set_polling_of(&info(), 1000), "{case}");
         assert_eq!(sent(0), NO_REQUESTS, "{case}");
     }
 }
@@ -156,26 +171,43 @@ fn read_prefers_pulsar_then_xs1_then_vaxee() {
     assert_eq!(silent_device(), "VAXEE 4K Dongle");
 }
 
+/// Two devices of each family.
+const PAIRS: [fn() -> HidDeviceInfo; 6] = [
+    pulsar_info,
+    pulsar_cabled_info,
+    || xs1_info(3),
+    || xs1_info(2),
+    vaxee_info,
+    vaxee_cabled_info,
+];
+
 #[test]
-fn set_polling_prefers_pulsar_then_xs1_then_vaxee() {
-    let failing = |info| FakeDevice::new(info, vec![Fail, Fail]);
-    plug_in(vec![
-        failing(vaxee_info()),
-        failing(xs1_info(3)),
-        failing(pulsar_info()),
-    ]);
+fn set_polling_writes_only_to_the_last_device_read() {
+    let plug_in_all = || {
+        let failing = |info: fn() -> _| FakeDevice::new(info(), vec![Fail, Fail]);
+        plug_in(PAIRS.map(failing).into());
+    };
+    for (target, info) in PAIRS.into_iter().enumerate() {
+        plug_in_all();
+        assert!(!set_polling_of(&info(), 1000));
+        // Twice, as the first may only wake it, and then no other device.
+        let expected: [usize; 6] = std::array::from_fn(|i| if i == target { 2 } else { 0 });
+        assert_eq!(std::array::from_fn(|i| sent(i).len()), expected);
+    }
+
+    // Nothing read yet, or the device read is gone.
+    plug_in_all();
     assert!(!set_polling(1000));
-    assert_eq!([0, 1, 2].map(|i| sent(i).len()), [0, 0, 2]);
-    plug_in(vec![failing(vaxee_info()), failing(xs1_info(3))]);
-    assert!(!set_polling(1000));
-    assert_eq!([0, 1].map(|i| sent(i).len()), [0, 1]);
+    let unplugged = device("unplugged", (PULSAR_VID, 1), (0xff02, 2), "X3");
+    assert!(!set_polling_of(&unplugged, 1000));
+    assert_eq!(std::array::from_fn(|i| sent(i).len()), [0; 6]);
 }
 
 #[test]
 fn set_polling_needs_an_open_device() {
-    for info in [pulsar_info(), xs1_info(3), vaxee_info()] {
-        plug_in(vec![FakeDevice::locked(info)]);
-        assert!(!set_polling(1000));
+    for info in PAIRS {
+        plug_in(vec![FakeDevice::locked(info())]);
+        assert!(!set_polling_of(&info(), 1000));
     }
 }
 
@@ -267,55 +299,77 @@ fn pulsar_battery_query_is_retried_once() {
     }
 }
 
-#[test]
-fn pulsar_reads_the_first_device_that_answers() {
-    let cabled = || {
-        let script = answers(vec![
-            pulsar_power_reply(),
-            pulsar_info_reply(),
-            pulsar_rate_reply(),
-        ]);
-        FakeDevice::new(pulsar_cabled_info(), script)
-    };
-    // An idle dongle, listed first: asked once, not twice, before moving on.
-    for (script, case) in [(vec![], "silent"), (vec![Fail], "write fails")] {
-        plug_in(vec![FakeDevice::new(pulsar_info(), script), cabled()]);
-        let status = reading();
-        assert_eq!(status.product, "Pulsar X3 LHD", "{case}");
-        assert_eq!(rates(&status), Some((1000, 1000)), "{case}");
-        assert_eq!(sent(0), [pulsar_power_request()], "{case}");
-        assert_eq!(sent(1).len(), 3, "{case}");
-    }
-
-    plug_in(vec![FakeDevice::locked(pulsar_info()), cabled()]);
-    assert_eq!(reading().product, "Pulsar X3 LHD");
-
-    // Both answer: the first listed wins and the other is left alone.
-    let dongle = FakeDevice::new(pulsar_info(), answers(vec![pulsar_power_reply()]));
-    plug_in(vec![dongle, cabled()]);
-    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
-    assert_eq!(sent(1), NO_REQUESTS);
+/// The replies of one full reading.
+fn pulsar_reading() -> Vec<Reaction> {
+    answers(vec![
+        pulsar_power_reply(),
+        pulsar_info_reply(),
+        pulsar_rate_reply(),
+    ])
 }
 
 #[test]
-fn pulsar_retries_every_device_once() {
-    let twice = [pulsar_power_request(), pulsar_power_request()];
+fn pulsar_reads_the_first_device_that_answers() {
+    let silent = || FakeDevice::new(pulsar_info(), vec![]);
+    let cabled = || FakeDevice::new(pulsar_cabled_info(), pulsar_reading());
+    // An idle dongle, listed first.
+    for (case, dongle) in [
+        ("silent", silent()),
+        ("write fails", FakeDevice::new(pulsar_info(), vec![Fail; 2])),
+        ("locked", FakeDevice::locked(pulsar_info())),
+    ] {
+        plug_in(vec![dongle, cabled()]);
+        let status = reading();
+        assert_eq!(status.product, "Pulsar X3 LHD", "{case}");
+        assert_eq!(rates(&status), Some((1000, 1000)), "{case}");
+    }
+
     plug_in(vec![
-        FakeDevice::new(pulsar_info(), vec![]),
+        silent(),
         FakeDevice::new(pulsar_cabled_info(), vec![]),
     ]);
     assert_eq!(silent_device(), "Pulsar 8K Dongle Gen.2");
-    assert_eq!(sent(0), twice);
-    assert_eq!(sent(1), twice);
+    let twice = [pulsar_power_request(), pulsar_power_request()];
+    assert_eq!([sent(0), sent(1)], [twice.clone(), twice]);
+}
 
-    // The second one needed waking.
-    let script = vec![Answer(vec![]), Answer(vec![pulsar_power_reply()])];
+#[test]
+fn pulsar_wakes_the_first_device_before_trying_the_next() {
+    let asleep = |info| {
+        let mut script = pulsar_reading();
+        script.insert(0, Answer(vec![]));
+        FakeDevice::new(info, script)
+    };
+    let awake = |info| FakeDevice::new(info, pulsar_reading());
+
+    // Never read before: listed order.
+    plug_in(vec![asleep(pulsar_info()), awake(pulsar_cabled_info())]);
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+    assert_eq!(sent(1), NO_REQUESTS);
+
+    // The last one read comes first, wherever it is listed.
+    plug_in(vec![awake(pulsar_cabled_info()), asleep(pulsar_info())]);
+    last_read(&pulsar_info());
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+    assert_eq!(sent(0), NO_REQUESTS);
+}
+
+#[test]
+fn pulsar_asks_an_idle_dongle_only_until_another_device_answers() {
+    let mut two_readings = pulsar_reading();
+    two_readings.extend(pulsar_reading());
+    // Then it goes silent, and the dongle's mouse is back.
+    let mut dongle = vec![Answer(vec![]), Answer(vec![])];
+    dongle.extend(pulsar_reading());
     plug_in(vec![
-        FakeDevice::new(pulsar_info(), vec![]),
-        FakeDevice::new(pulsar_cabled_info(), script),
+        FakeDevice::new(pulsar_info(), dongle),
+        FakeDevice::new(pulsar_cabled_info(), two_readings),
     ]);
-    assert_eq!(reading().product, "Pulsar X3 LHD");
-    assert_eq!(sent(0), twice);
+    for _ in 0..2 {
+        assert_eq!(reading().product, "Pulsar X3 LHD");
+        assert_eq!(sent(0).len(), 2);
+    }
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
 }
 
 #[test]
@@ -359,7 +413,7 @@ fn pulsar_set_500() -> Vec<u8> {
 #[test]
 fn pulsar_set_polling() {
     plug_in_pulsar(answers(vec![pulsar_set_500()]));
-    assert!(set_polling(500));
+    assert!(set_polling_of(&pulsar_info(), 500));
     assert_eq!(sent(0), [pulsar_set_500()]);
 }
 
@@ -370,33 +424,25 @@ fn pulsar_set_polling_is_retried_once() {
     let twice = [pulsar_set_500(), pulsar_set_500()];
 
     plug_in_pulsar(vec![Answer(vec![]), Answer(vec![pulsar_set_500()])]);
-    assert!(set_polling(500));
+    assert!(set_polling_of(&pulsar_info(), 500));
     assert_eq!(sent(0), twice);
 
     plug_in_pulsar(answers(vec![wrong_ack.clone(), wrong_ack]));
-    assert!(!set_polling(500));
+    assert!(!set_polling_of(&pulsar_info(), 500));
     assert_eq!(sent(0), twice);
 }
 
 #[test]
-fn pulsar_set_polling_moves_on_to_the_next_device() {
-    let refused = pulsar(&[0x08, 0x07, 0, 0, 0, 2, 0x01, 0x54], 0xef); // made up
-    let cases = [
-        ("silent", FakeDevice::new(pulsar_info(), vec![]), 1),
-        (
-            "wrong ack",
-            FakeDevice::new(pulsar_info(), answers(vec![refused])),
-            1,
-        ),
-        ("locked", FakeDevice::locked(pulsar_info()), 0),
-    ];
-    for (case, first, asked) in cases {
-        let script = answers(vec![pulsar_set_500()]);
-        plug_in(vec![first, FakeDevice::new(pulsar_cabled_info(), script)]);
-        assert!(set_polling(500), "{case}");
-        assert_eq!(sent(0).len(), asked, "{case}");
-        assert_eq!(sent(1), [pulsar_set_500()], "{case}");
-    }
+fn pulsar_set_polling_never_moves_on_to_another_mouse() {
+    // The dongle's mouse is read, then sleeps through the write.
+    plug_in(vec![
+        FakeDevice::new(pulsar_info(), pulsar_reading()),
+        FakeDevice::new(pulsar_cabled_info(), answers(vec![pulsar_set_500()])),
+    ]);
+    assert_eq!(reading().product, "Pulsar 8K Dongle Gen.2");
+    assert!(!set_polling(500));
+    assert_eq!(sent(0)[3..], [pulsar_set_500(), pulsar_set_500()]);
+    assert_eq!(sent(1), NO_REQUESTS);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +512,14 @@ fn xs1_reads_battery_and_polling_from_interface_3() {
             xs1(&[0x00, 0x01, 0x89, 0x02], 0x8c),
         ]
     );
+}
+
+#[test]
+fn xs1_reads_the_last_device_first() {
+    plug_in(vec![xs1_answering(3), xs1_answering(2)]);
+    last_read(&xs1_info(2));
+    assert_eq!(reading().percent, 98);
+    assert_eq!(sent(0), NO_REQUESTS);
 }
 
 #[test]
@@ -557,26 +611,23 @@ fn xs1_set_1000() -> Vec<u8> {
 }
 
 #[test]
-fn xs1_set_polling() {
+fn xs1_set_polling_is_retried_once() {
     let ack = xs1(&[0x01, 0x01, 0x09, 0x02, 0, 0, 0, 0x08], 0x15);
     // Made up: an acknowledgement for 2 kHz.
     let wrong_ack = xs1(&[0x01, 0x01, 0x09, 0x02, 0, 0, 0, 0x10], 0x1d);
-    let device = |interface, reply| FakeDevice::new(xs1_info(interface), answers(vec![reply]));
+    let plug_in_xs1 = |replies| plug_in(vec![FakeDevice::new(xs1_info(3), answers(replies))]);
 
-    plug_in(vec![device(2, ack.clone()), device(3, ack.clone())]);
-    assert!(set_polling(1000));
-    assert_eq!(sent(0), NO_REQUESTS);
-    assert_eq!(sent(1), [xs1_set_1000()]);
-
-    // Not resent to the same collection, but the next one gets a go.
-    plug_in(vec![device(2, ack), device(3, wrong_ack.clone())]);
-    assert!(set_polling(1000));
+    plug_in_xs1(vec![ack.clone()]);
+    assert!(set_polling_of(&xs1_info(3), 1000));
     assert_eq!(sent(0), [xs1_set_1000()]);
-    assert_eq!(sent(1), [xs1_set_1000()]);
 
-    plug_in(vec![device(3, wrong_ack)]);
-    assert!(!set_polling(1000));
-    assert_eq!(sent(0), [xs1_set_1000()]);
+    plug_in_xs1(vec![wrong_ack.clone(), ack]);
+    assert!(set_polling_of(&xs1_info(3), 1000));
+    assert_eq!(sent(0), [xs1_set_1000(), xs1_set_1000()]);
+
+    plug_in_xs1(vec![wrong_ack.clone(), wrong_ack]);
+    assert!(!set_polling_of(&xs1_info(3), 1000));
+    assert_eq!(sent(0), [xs1_set_1000(), xs1_set_1000()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +719,6 @@ fn vaxee_gives_up_after_two_attempts() {
 
 #[test]
 fn vaxee_reads_the_first_device_that_answers() {
-    // An idle dongle, listed first: asked once, not twice, before moving on.
     let script = answers(vec![
         vaxee_battery_reply(),
         vaxee_charging_reply(),
@@ -676,32 +726,20 @@ fn vaxee_reads_the_first_device_that_answers() {
         vaxee([0x0e, 0xa5, 0x08, 0x01, 0x01, 0x01]),
     ]);
     plug_in(vec![
-        FakeDevice::new(vaxee_info(), vec![Fail, Fail]),
+        FakeDevice::new(vaxee_info(), vec![Fail; 4]),
         FakeDevice::new(vaxee_cabled_info(), script),
     ]);
     let status = reading();
     assert_eq!(status.product, "VAXEE XE-S");
     // The ceiling of the cable, not the dongle.
     assert_eq!(rates(&status), Some((1000, 1000)));
-    assert_eq!(sent(0), [0x0b, 0x10].map(vaxee_read_request));
+    assert_eq!(sent(0), [0x0b, 0x10, 0x0b, 0x10].map(vaxee_read_request));
 
     plug_in(vec![
         FakeDevice::locked(vaxee_info()),
         FakeDevice::locked(vaxee_cabled_info()),
     ]);
     assert_eq!(silent_device(), "VAXEE 4K Dongle");
-}
-
-#[test]
-fn vaxee_set_polling_moves_on_to_the_next_device() {
-    let ack = vaxee([0x0e, 0xa5, 0x07, 0x03, 0x01, 0x01]);
-    plug_in(vec![
-        FakeDevice::new(vaxee_info(), vec![Fail]),
-        FakeDevice::new(vaxee_cabled_info(), answers(vec![ack])),
-    ]);
-    assert!(set_polling(1000));
-    assert_eq!(sent(0), [vaxee_set_1000()]);
-    assert_eq!(sent(1), [vaxee_set_1000()]);
 }
 
 #[test]
@@ -730,15 +768,15 @@ fn vaxee_set_polling_is_retried_once() {
     let nak = vaxee([0x0e, 0xa5, 0x07, 0x03, 0x01, 0x00]); // made up
 
     plug_in_vaxee(answers(vec![ack.clone()]));
-    assert!(set_polling(1000));
+    assert!(set_polling_of(&vaxee_info(), 1000));
     assert_eq!(sent(0), [vaxee_set_1000()]);
 
     plug_in_vaxee(answers(vec![nak.clone(), ack]));
-    assert!(set_polling(1000));
+    assert!(set_polling_of(&vaxee_info(), 1000));
     assert_eq!(sent(0), [vaxee_set_1000(), vaxee_set_1000()]);
 
     plug_in_vaxee(answers(vec![nak.clone(), nak]));
-    assert!(!set_polling(1000));
+    assert!(!set_polling_of(&vaxee_info(), 1000));
     assert_eq!(sent(0), [vaxee_set_1000(), vaxee_set_1000()]);
 }
 
@@ -751,7 +789,8 @@ fn unsupported_rates_write_nothing() {
     ];
     for (info, hz) in cases {
         let product = info.product.clone();
-        plug_in(vec![FakeDevice::new(info, vec![])]);
+        last_read(&info);
+        crate::hid::plug_in(vec![FakeDevice::new(info, vec![])]);
         assert!(!set_polling(hz), "{product}");
         assert_eq!(sent(0), NO_REQUESTS, "{product}");
     }

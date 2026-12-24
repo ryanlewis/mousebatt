@@ -12,6 +12,7 @@ mod real;
 pub use real::*;
 
 /// What a device does with one request.
+#[derive(Clone)]
 pub enum Reaction {
     /// The transfer itself fails.
     Fail,
