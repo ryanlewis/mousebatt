@@ -1,6 +1,6 @@
 # mousebatt
 
-A tiny Windows system-tray battery monitor for Pulsar and VAXEE wireless gaming mice.
+A tiny Windows system-tray battery monitor for Pulsar, VAXEE and Logitech wireless gaming mice.
 The current battery percentage is drawn directly onto the tray icon.
 
 ![Tray icon showing 90% with tooltip "Pulsar 8K Dongle Gen.2 — 90% · 4.07 V"](docs/tray.png)
@@ -16,9 +16,12 @@ The current battery percentage is drawn directly onto the tray icon.
 | Pulsar (VID `0x3710`) | X3 LHD CrazyLight mini / Medium | wired and 8K Dongle Gen.2 |
 | Pulsar (VID `0x3710`), XS-1 platform | X2A v3 eS Mini | wired and 8K dongle (PID `0x5403`) |
 | VAXEE (VID `0x3057`) | XE-S | 4K wireless dongle |
+| Logitech (VID `0x046d`) | PRO 2 LIGHTSPEED | LIGHTSPEED receiver (PID `0xc54d`) |
 
 Other mice from these vendors that use the same receivers/firmware will likely work,
 since devices are matched by vendor ID + HID usage page rather than specific product IDs.
+For Logitech that means mice with the HID++ "unified battery" feature (`0x1004`), first
+pairing slot only; older models that report just a voltage are not supported.
 
 ## What it does
 
@@ -40,7 +43,8 @@ since devices are matched by vendor ID + HID usage page rather than specific pro
   picking one writes it to the mouse, the same setting the vendor's web driver changes.
   Pulsar: 125 Hz–1 kHz on cable, up to 8 kHz on the 8K dongle (the X2A v3 Mini also does
   8 kHz on its cable). VAXEE: 500 Hz–4 kHz on the
-  4K dongle (1 kHz max on cable or in a "Standard" tracking mode)
+  4K dongle (1 kHz max on cable or in a "Standard" tracking mode). Logitech: the rate is
+  shown in the tooltip only, because the mouse rejected changes when tested with its onboard profile active
 
 If the mouse is asleep and doesn't answer, the last known value is shown in gray and
 marked stale in the tooltip — it recovers on the next poll.
@@ -74,7 +78,7 @@ taskbar (or enable it under taskbar settings) to keep it visible.
 These mice estimate charge from battery voltage (no coulomb counting), so the
 percentage jumps up when you plug in and sags back when you unplug — that's the
 firmware's estimate, not a bug here. Treat readings as roughly ±10%.
-VAXEE and the Pulsar XS-1 mice (X2A v3) don’t expose voltage.
+VAXEE, Logitech and the Pulsar XS-1 mice (X2A v3) don’t expose voltage.
 VAXEE also reports in 5% steps.
 
 The X2A v3’s 8K dongle can’t tell "mouse asleep" from "still waiting", so a
@@ -99,11 +103,14 @@ The vendor protocols were reverse-engineered by the community:
 - VAXEE: feature-report protocol documented in [stuffz/mouse-battery-monitor](https://github.com/stuffz/mouse-battery-monitor);
   the polling-rate (`0x07`) and tracking-mode (`0x08`) commands follow the
   [VAXEE Control Center](https://vcc.vaxee.co/) web driver
+- Logitech: HID++ 2.0, with the feature numbers as used by the Linux
+  [`hid-logitech-hidpp`](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-logitech-hidpp.c)
+  driver and [Solaar](https://github.com/pwr-Solaar/Solaar)
 
 ## Privacy
 
 mousebatt makes no network connections and collects nothing. It only opens HID
-interfaces whose vendor ID is Pulsar or VAXEE, sends the vendor's battery query,
+interfaces whose vendor ID is Pulsar, VAXEE or Logitech, sends the vendor's battery query,
 and reads the reply. The only thing it ever writes to a mouse is the polling rate you
 pick from the menu. The "Start with Windows" toggle writes one value under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and the **Icon style** choice is
@@ -114,7 +121,7 @@ mouse, and when the Windows colours or the display scale change; nothing else on
 ## Adding a mouse
 
 Devices are matched by vendor ID and HID usage page in `src/protocol.rs`
-(`read_battery`), and the two vendor protocols live in the same file as pure
+(`read_battery`), and the vendor protocols live in the same file as pure
 functions with unit tests. To add support for another mouse:
 
 1. Find its VID/PID and the vendor-specific usage page (Device Manager → Details →
@@ -123,7 +130,7 @@ functions with unit tests. To add support for another mouse:
    `hid-*` drivers are the best starting points.
 3. Add a `parse_*` function with a test using a captured reply, and a branch in `read_battery`.
 
-Issues and PRs for other Pulsar/VAXEE models (or other vendors) are welcome; please
+Issues and PRs for other Pulsar/VAXEE/Logitech models (or other vendors) are welcome; please
 include the product string from the tooltip and, ideally, a captured report.
 
 ## License
