@@ -6,6 +6,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## [Unreleased]
 
 ### Added
+- Logitech PRO 2 LIGHTSPEED on its receiver: battery, charging state, and the current
+  wireless polling rate in the tooltip. Other Logitech mice with the HID++ "unified battery"
+  feature should work too. The **Polling rate** submenu is not offered for them: the
+  mouse rejected rate changes when tested with its onboard profile active.
 - Pulsar X2A v3 (XS-1 platform, e.g. the X2A v3 eS Mini) on its cable or 8K dongle:
   battery, charging state and the **Polling rate** submenu (125 Hz–8 kHz). These mice
   use a 64-byte feature-report protocol on a different HID collection, so they were

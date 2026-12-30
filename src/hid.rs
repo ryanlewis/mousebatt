@@ -38,7 +38,8 @@ const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 /// preparsed-data / product-string queries.
 pub const PULSAR_VID: u16 = 0x3710;
 pub const VAXEE_VID: u16 = 0x3057;
-const VENDOR_IDS: [u16; 2] = [PULSAR_VID, VAXEE_VID];
+pub const LOGITECH_VID: u16 = 0x046d;
+const VENDOR_IDS: [u16; 3] = [PULSAR_VID, VAXEE_VID, LOGITECH_VID];
 
 // `pid` tells receivers from cabled mice; `usage` picks the Pulsar XS-1
 // control collection.

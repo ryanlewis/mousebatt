@@ -1,4 +1,4 @@
-//! mousebatt — tray battery monitor for Pulsar / VAXEE wireless mice.
+//! mousebatt — tray battery monitor for Pulsar / VAXEE / Logitech wireless mice.
 //! Zero-CPU design: blocked in GetMessage, woken by a coarse poll timer,
 //! device-change broadcasts, or resume-from-sleep.
 #![windows_subsystem = "windows"]
@@ -555,9 +555,9 @@ fn show_menu(hwnd: HWND) {
     let cmd = unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_REFRESH, wide("Refresh now").as_ptr());
-        // Only shown once the mouse has reported its rate; lists what the
-        // current link (cable or dongle) can do.
-        if let Some(p) = polling {
+        // Only shown once the mouse has reported a rate we can change; lists what
+        // the current link (cable or dongle) can do.
+        if let Some(p) = polling.filter(|p| !p.rates.is_empty()) {
             let sub = CreatePopupMenu();
             for (i, &hz) in p.rates.iter().enumerate() {
                 if hz > p.max_hz {

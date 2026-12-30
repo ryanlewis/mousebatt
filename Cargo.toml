@@ -2,7 +2,7 @@
 name = "mousebatt"
 version = "0.2.0"
 edition = "2021"
-description = "Tray battery monitor for Pulsar and VAXEE wireless mice"
+description = "Tray battery monitor for Pulsar, VAXEE and Logitech wireless mice"
 license = "MIT"
 repository = "https://github.com/ryanlewis/mousebatt"
 readme = "README.md"
